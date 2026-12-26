@@ -9,6 +9,7 @@
 #include "../common/sm70_common.cuh"
 #include "dense_tiled_hmma.cuh"
 #include "fp16_gemm_common.cuh"
+#include "p11b_gemv.cuh"
 #include "onecat/ops_gemm.h"
 #include <cuda_fp16.h>
 #include <stdint.h>
@@ -1313,6 +1314,21 @@ bool launch_gemv_batch(
     int m_batch,
     bool allow_fused_dp,
     cudaStream_t cu_stream) {
+  if (d->p11b_ex3 != nullptr) {
+    const int has_esc = (d->num_escapes > 0 && d->rowptr != nullptr) ? 1 : 0;
+    onecat::sm70::p11b_detail::launch_p11b_gemv(
+        static_cast<const uint8_t*>(d->sm),
+        static_cast<const uint32_t*>(d->p11b_ex3),
+        static_cast<const uint2*>(d->p11b_meta),
+        static_cast<const uint16_t*>(d->p11b_b3),
+        static_cast<const uint8_t*>(d->exp_lut),
+        static_cast<const int32_t*>(d->rowptr),
+        static_cast<const int32_t*>(d->ecol),
+        static_cast<const float*>(d->eval),
+        static_cast<const __half*>(d->bias),
+        x, y, m_batch, d->n, d->k, has_esc, cu_stream);
+    return false;
+  }
   const int has_esc_hmma = (d->num_escapes > 0 && d->rowptr != nullptr) ? 1 : 0;
   const bool prefer_vec16 = (m_batch <= 5) && (d->n >= 2048) && (d->k >= 4096);
   const bool prefer_n32 = (m_batch >= 6 && m_batch <= 8 && d->n >= 4096 && (d->n & 31) == 0 && (d->k & 63) == 0);
@@ -1672,7 +1688,7 @@ extern "C" OnecatStatus onecat_gemm_p12(OnecatSession sess,
                                         const OnecatGemmP12Desc* desc,
                                         OnecatStream stream) {
   if (sess == nullptr || desc == nullptr || desc->input == nullptr ||
-      desc->sm == nullptr || desc->ex == nullptr || desc->exp_lut == nullptr ||
+      desc->sm == nullptr || (desc->ex == nullptr && desc->p11b_ex3 == nullptr) || desc->exp_lut == nullptr ||
       desc->output == nullptr || desc->m < 0 || desc->n <= 0 || desc->k <= 0) {
     return ONECAT_ERR_INVALID_ARG;
   }
@@ -1688,7 +1704,7 @@ extern "C" OnecatStatus onecat_gemm_p12(OnecatSession sess,
   auto* y_base = static_cast<__half*>(desc->output);
 
   // Single-pass FuseSpec/speculative fast path (9 <= M <= 16): one HBM2 weight read, zero workspace.
-  if (desc->m >= 9 && desc->m <= 16 && (desc->n & 7) == 0 && (desc->k & 127) == 0) {
+  if (desc->p11b_ex3 == nullptr && desc->m >= 9 && desc->m <= 16 && (desc->n & 7) == 0 && (desc->k & 127) == 0) {
     const bool has_esc = (desc->num_escapes > 0 && desc->rowptr != nullptr);
     const bool fuse_dp4 = (desc->dp_push_gen != nullptr && desc->dp_world_size == 4);
     auto* s0_0 = static_cast<uint4*>(desc->dp_slot0[0]);
@@ -1750,7 +1766,7 @@ extern "C" OnecatStatus onecat_gemm_p12(OnecatSession sess,
 
   // Medium-batch fast path (13 <= M <= 256): in-kernel P12 SMEM-staged HMMA884
   // (zero FP16 weight workspace round-trip, FP32 acc, optional CSR escape epilogue).
-  if (desc->m <= 256 && (desc->n & 31) == 0 && (desc->k & 63) == 0 &&
+  if (desc->p11b_ex3 == nullptr && desc->m <= 256 && (desc->n & 31) == 0 && (desc->k & 63) == 0 &&
       desc->bias == nullptr) {
     using onecat::sm70::dense_detail::MultiOutPod;
     using onecat::sm70::dense_detail::MultiWeightPod;
@@ -1850,13 +1866,22 @@ extern "C" OnecatStatus onecat_gemm_p12(OnecatSession sess,
 
   for (int r0 = 0; r0 < desc->n; r0 += max_rows) {
     const int rn = min(max_rows, desc->n - r0);
-    const size_t n8 = ((size_t)rn * (size_t)desc->k) >> 3;
-    k_unpack_p12_h16_vec8<<<(unsigned int)ceil_div(n8, (size_t)256), 256, 0, cu_stream>>>(
-        sm_base + (size_t)r0 * desc->k,
-        ex_base + (size_t)r0 * (desc->k >> 1),
-        lut,
-        ws_fp16,
-        n8);
+    if (desc->p11b_ex3 != nullptr) {
+      onecat::sm70::p11b_detail::k_unpack_p11b_h16_range<<<ceil_div(rn, 4), 128, 0, cu_stream>>>(
+          sm_base,
+          static_cast<const uint32_t*>(desc->p11b_ex3),
+          static_cast<const uint2*>(desc->p11b_meta),
+          static_cast<const uint16_t*>(desc->p11b_b3),
+          lut, ws_fp16, r0, rn, desc->k);
+    } else {
+      const size_t n8 = ((size_t)rn * (size_t)desc->k) >> 3;
+      k_unpack_p12_h16_vec8<<<(unsigned int)ceil_div(n8, (size_t)256), 256, 0, cu_stream>>>(
+          sm_base + (size_t)r0 * desc->k,
+          ex_base + (size_t)r0 * (desc->k >> 1),
+          lut,
+          ws_fp16,
+          n8);
+    }
     if (desc->num_escapes > 0 && rowptr != nullptr) {
       k_esc_p12_h16_range<<<ceil_div(rn, 256), 256, 0, cu_stream>>>(
           rowptr, ecol, eval, ws_fp16, r0, rn, desc->k);
@@ -2028,7 +2053,7 @@ static OnecatStatus launch_gemm_p12_glu(
     OnecatStream stream,
     const char* tag) {
   if (sess == nullptr || desc == nullptr || desc->input == nullptr ||
-      desc->sm == nullptr || desc->ex == nullptr || desc->exp_lut == nullptr ||
+      desc->sm == nullptr || (desc->ex == nullptr && desc->p11b_ex3 == nullptr) || desc->exp_lut == nullptr ||
       out_mid == nullptr) {
     return ONECAT_ERR_INVALID_ARG;
   }
@@ -2042,6 +2067,22 @@ static OnecatStatus launch_gemm_p12_glu(
   }
   const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   const bool has_esc = (desc->num_escapes > 0 && desc->rowptr != nullptr);
+  if (desc->p11b_ex3 != nullptr) {
+    onecat::sm70::p11b_detail::launch_p11b_glu<kGeGlu>(
+        static_cast<const uint8_t*>(desc->sm),
+        static_cast<const uint32_t*>(desc->p11b_ex3),
+        static_cast<const uint2*>(desc->p11b_meta),
+        static_cast<const uint16_t*>(desc->p11b_b3),
+        static_cast<const uint8_t*>(desc->exp_lut),
+        static_cast<const int32_t*>(desc->rowptr),
+        static_cast<const int32_t*>(desc->ecol),
+        static_cast<const float*>(desc->eval),
+        static_cast<const __half*>(desc->bias),
+        static_cast<const __half*>(desc->input),
+        static_cast<__half*>(out_mid),
+        desc->m, inter_local, desc->k, has_esc ? 1 : 0, cu_stream);
+    return check_kernel_launch(tag);
+  }
   if (desc->m >= 2 && desc->m <= 5 && inter_local >= 2048 && desc->k >= 4096 && (desc->k & 15) == 0) {
     const dim3 grid(ceil_div(inter_local, 4));
     const auto* sm = static_cast<const uint8_t*>(desc->sm);

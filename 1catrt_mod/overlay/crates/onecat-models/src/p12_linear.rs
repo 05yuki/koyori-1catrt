@@ -23,10 +23,11 @@ impl LinearWeight {
         stream: OnecatStream,
     ) -> Result<bool> {
         let Self::P12 {
-            sm, ex, exp_lut, rowptr, ecol, eval, num_escapes, n, k,
+            sm, ex, p11b_ex3, p11b_meta, p11b_b3, exp_lut, rowptr, ecol, eval, num_escapes, n, k,
         } = *self else {
             return Ok(false);
         };
+        if !p11b_ex3.is_null() { return Ok(false); }
         let k_ok = if m == 1 { (k & 15) == 0 } else { (k & 127) == 0 };
         let d3_pad = (d3 + 7) & !7;
         if !(1..=16).contains(&m)
@@ -64,6 +65,9 @@ impl LinearWeight {
                 dp_slot1: [std::ptr::null_mut(); 3],
                 dp_push_gen: std::ptr::null(),
                 dp_world_size: 0,
+                p11b_ex3: p11b_ex3.as_ptr(),
+                p11b_meta: p11b_meta.as_ptr(),
+                p11b_b3: p11b_b3.as_ptr(),
             },
             out0, out1, out2, out3, d0, d1, d2, d3, stream,
         )?;
@@ -80,7 +84,7 @@ impl LinearWeight {
         stream: OnecatStream,
     ) -> Result<bool> {
         let Self::P12 {
-            sm, ex, exp_lut, rowptr, ecol, eval, num_escapes, n, k,
+            sm, ex, p11b_ex3, p11b_meta, p11b_b3, exp_lut, rowptr, ecol, eval, num_escapes, n, k,
         } = *self else {
             return Ok(false);
         };
@@ -109,6 +113,9 @@ impl LinearWeight {
                 dp_slot1: [std::ptr::null_mut(); 3],
                 dp_push_gen: std::ptr::null(),
                 dp_world_size: 0,
+                p11b_ex3: p11b_ex3.as_ptr(),
+                p11b_meta: p11b_meta.as_ptr(),
+                p11b_b3: p11b_b3.as_ptr(),
             },
             out_mid,
             inter_local,
@@ -127,7 +134,7 @@ impl LinearWeight {
         stream: OnecatStream,
     ) -> Result<bool> {
         let Self::P12 {
-            sm, ex, exp_lut, rowptr, ecol, eval, num_escapes, n, k,
+            sm, ex, p11b_ex3, p11b_meta, p11b_b3, exp_lut, rowptr, ecol, eval, num_escapes, n, k,
         } = *self else {
             return Ok(false);
         };
@@ -156,6 +163,9 @@ impl LinearWeight {
                 dp_slot1: [std::ptr::null_mut(); 3],
                 dp_push_gen: std::ptr::null(),
                 dp_world_size: 0,
+                p11b_ex3: p11b_ex3.as_ptr(),
+                p11b_meta: p11b_meta.as_ptr(),
+                p11b_b3: p11b_b3.as_ptr(),
             },
             out_mid,
             inter_local,
@@ -176,7 +186,7 @@ impl LinearWeight {
         stream: OnecatStream,
     ) -> Result<bool> {
         let Self::P12 {
-            sm, ex, exp_lut, rowptr, ecol, eval, num_escapes, n, k,
+            sm, ex, p11b_ex3, p11b_meta, p11b_b3, exp_lut, rowptr, ecol, eval, num_escapes, n, k,
         } = *self else {
             return Ok(false);
         };
@@ -205,6 +215,9 @@ impl LinearWeight {
                 dp_slot1: [mb.slot1[0].as_mut_ptr(), mb.slot1[1].as_mut_ptr(), mb.slot1[2].as_mut_ptr()],
                 dp_push_gen: mb.push_gen.as_ptr(),
                 dp_world_size: mb.world_size,
+                p11b_ex3: p11b_ex3.as_ptr(),
+                p11b_meta: p11b_meta.as_ptr(),
+                p11b_b3: p11b_b3.as_ptr(),
             },
             stream,
         )?;
@@ -217,7 +230,7 @@ impl LinearWeight {
     #[inline]
     pub fn slice_p12_prefix_rows(&self, prefix_n: i32) -> Option<Self> {
         let Self::P12 {
-            sm, ex, exp_lut, rowptr, ecol, eval, num_escapes, n, k,
+            sm, ex, p11b_ex3, p11b_meta, p11b_b3, exp_lut, rowptr, ecol, eval, num_escapes, n, k,
         } = *self else {
             return None;
         };
@@ -227,6 +240,9 @@ impl LinearWeight {
         Some(Self::P12 {
             sm,
             ex,
+            p11b_ex3,
+            p11b_meta,
+            p11b_b3,
             exp_lut,
             rowptr,
             ecol,
@@ -247,10 +263,11 @@ impl LinearWeight {
         stream: OnecatStream,
     ) -> Result<bool> {
         let Self::P12 {
-            sm, ex, exp_lut, rowptr, ecol, eval, num_escapes, n, k,
+            sm, ex, p11b_ex3, p11b_meta, p11b_b3, exp_lut, rowptr, ecol, eval, num_escapes, n, k,
         } = *self else {
             return Ok(false);
         };
+        if !p11b_ex3.is_null() { return Ok(false); }
         if !(1..=16).contains(&m) || (k & 15) != 0 {
             return Ok(false);
         }
@@ -276,6 +293,9 @@ impl LinearWeight {
                 dp_slot1: [std::ptr::null_mut(); 3],
                 dp_push_gen: std::ptr::null(),
                 dp_world_size: 0,
+                p11b_ex3: p11b_ex3.as_ptr(),
+                p11b_meta: p11b_meta.as_ptr(),
+                p11b_b3: p11b_b3.as_ptr(),
             },
             clamp_scale,
             stream,
@@ -298,10 +318,11 @@ impl LinearWeight {
         stream: OnecatStream,
     ) -> Result<bool> {
         let Self::P12 {
-            sm, ex, exp_lut, rowptr, ecol, eval, num_escapes, n, k,
+            sm, ex, p11b_ex3, p11b_meta, p11b_b3, exp_lut, rowptr, ecol, eval, num_escapes, n, k,
         } = *self else {
             return Ok(false);
         };
+        if !p11b_ex3.is_null() { return Ok(false); }
         if m <= 0
             || (k & 15) != 0
             || d0 <= 0
@@ -337,6 +358,9 @@ impl LinearWeight {
                 dp_slot1: [std::ptr::null_mut(); 3],
                 dp_push_gen: std::ptr::null(),
                 dp_world_size: 0,
+                p11b_ex3: p11b_ex3.as_ptr(),
+                p11b_meta: p11b_meta.as_ptr(),
+                p11b_b3: p11b_b3.as_ptr(),
             },
             out0_fp16,
             out1_fp32,
@@ -361,10 +385,11 @@ impl LinearWeight {
         stream: OnecatStream,
     ) -> Result<bool> {
         let Self::P12 {
-            sm, ex, exp_lut, rowptr, ecol, eval, num_escapes, n, k,
+            sm, ex, p11b_ex3, p11b_meta, p11b_b3, exp_lut, rowptr, ecol, eval, num_escapes, n, k,
         } = *self else {
             return Ok(false);
         };
+        if !p11b_ex3.is_null() { return Ok(false); }
         if m <= 0 || (k & 15) != 0 || (a_row_stride > 0 && a_row_stride < k) {
             return Ok(false);
         }
@@ -390,6 +415,9 @@ impl LinearWeight {
                 dp_slot1: [std::ptr::null_mut(); 3],
                 dp_push_gen: std::ptr::null(),
                 dp_world_size: 0,
+                p11b_ex3: p11b_ex3.as_ptr(),
+                p11b_meta: p11b_meta.as_ptr(),
+                p11b_b3: p11b_b3.as_ptr(),
             },
             a_row_stride,
             beta,

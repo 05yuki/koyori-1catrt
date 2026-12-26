@@ -537,6 +537,161 @@ fn f32_le_bytes(v: &[f32], pad_len: usize) -> Vec<u8> {
     out
 }
 
+
+/// Native `p11b` parallel bit-plane exponent payload converted losslessly from 4-bit `p12` nibbles.
+/// Eliminates `p12_ex` completely: 3-bit dense plane (`ex3`) + per-tile `(flag3, base_off)` (`meta`)
+/// + sparse `bit[3]` masks (`b3`), saving ~5.9% total weight bytes vs `p12` (~29.4% vs BF16).
+pub struct P11BEx {
+    pub ex3: Vec<u8>,   // [rows, n_pairs * 96] u32 little-endian bytes
+    pub meta: Vec<u8>,  // [rows, n_tiles, 2] u32 little-endian bytes
+    pub b3: Vec<u8>,    // [nnz_b3] u16 little-endian bytes
+    pub exp_lut: [u8; 16],
+    pub n_tiles: usize,
+    pub n_pairs: usize,
+    pub nnz_b3: usize,
+}
+
+#[inline]
+pub fn p11b_pack_enabled() -> bool {
+    std::env::var("ONECAT_PACK_P11B").map(|v| v == "1").unwrap_or(false)
+}
+
+pub fn convert_p12_ex_to_p11b(ex: &[u8], exp_lut: &[u8; 16], rows: usize, cols: usize) -> P11BEx {
+    debug_assert_eq!(cols & 15, 0);
+    let n16 = cols >> 4;
+    let n_tiles = (n16 + 31) >> 5;
+    let n_pairs = (n_tiles + 1) >> 1;
+    let row_ex_bytes = cols >> 1;
+
+    // Sort codes 0..15 by descending frequency so top-8 exponents get bit[3]==0 (codes 0..7).
+    // Code 15 (zero/escape) stays fixed at 15.
+    let mut freq = [0u64; 16];
+    for &b in ex {
+        freq[(b & 0xF) as usize] += 1;
+        freq[(b >> 4) as usize] += 1;
+    }
+    let mut order: [usize; 15] = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14];
+    order.sort_by(|&a, &b| freq[b].cmp(&freq[a]).then_with(|| a.cmp(&b)));
+    let mut old_to_new = [15u8; 16];
+    let mut new_exp_lut = [0u8; 16];
+    for (new_c, &old_c) in order.iter().enumerate() {
+        old_to_new[old_c] = new_c as u8;
+        new_exp_lut[new_c] = exp_lut[old_c];
+    }
+    new_exp_lut[15] = exp_lut[15];
+
+    let mut ex3_u32 = vec![0u32; rows * n_pairs * 96];
+    let mut meta_u32 = vec![0u32; rows * n_tiles * 2];
+    let mut b3_u16: Vec<u16> = Vec::with_capacity(rows * n_tiles * 6);
+
+    #[inline]
+    fn split16(ex_row: &[u8], q: usize, map: &[u8; 16]) -> (u32, u32, u16) {
+        let base = q * 8;
+        let mut la = 0u32;
+        let mut lb = 0u32;
+        let mut bm = 0u16;
+        for i in 0..4 {
+            let b0 = ex_row[base + i];
+            let c0 = map[(b0 & 0xF) as usize] as u32;
+            let c1 = map[(b0 >> 4) as usize] as u32;
+            la |= (c0 & 7) << (i * 6);
+            la |= (c1 & 7) << (i * 6 + 3);
+            bm |= (((c0 >> 3) & 1) as u16) << (i * 2);
+            bm |= (((c1 >> 3) & 1) as u16) << (i * 2 + 1);
+
+            let b1 = ex_row[base + 4 + i];
+            let d0 = map[(b1 & 0xF) as usize] as u32;
+            let d1 = map[(b1 >> 4) as usize] as u32;
+            lb |= (d0 & 7) << (i * 6);
+            lb |= (d1 & 7) << (i * 6 + 3);
+            bm |= (((d0 >> 3) & 1) as u16) << (8 + i * 2);
+            bm |= (((d1 >> 3) & 1) as u16) << (8 + i * 2 + 1);
+        }
+        (la, lb, bm)
+    }
+
+    for r in 0..rows {
+        let ex_row = &ex[r * row_ex_bytes..(r + 1) * row_ex_bytes];
+        for p in 0..n_pairs {
+            let t0 = p << 1;
+            let t1 = t0 + 1;
+            let mut f0 = 0u32;
+            let mut f1 = 0u32;
+            let mut b3_0s = [0u16; 32];
+            let mut b3_1s = [0u16; 32];
+            let dst_base = (r * n_pairs + p) * 96;
+
+            for lane in 0..32 {
+                let q0 = t0 * 32 + lane;
+                let q1 = t1 * 32 + lane;
+                let (l0a, l0b) = if q0 < n16 {
+                    let (a, b, m) = split16(ex_row, q0, &old_to_new);
+                    if m != 0 {
+                        f0 |= 1u32 << lane;
+                        b3_0s[lane] = m;
+                    }
+                    (a, b)
+                } else {
+                    (0, 0)
+                };
+                let (l1a, l1b) = if t1 < n_tiles && q1 < n16 {
+                    let (a, b, m) = split16(ex_row, q1, &old_to_new);
+                    if m != 0 {
+                        f1 |= 1u32 << lane;
+                        b3_1s[lane] = m;
+                    }
+                    (a, b)
+                } else {
+                    (0, 0)
+                };
+                ex3_u32[dst_base + lane] = l0a | ((l0b & 0xFF) << 24);
+                ex3_u32[dst_base + 32 + lane] = (l0b >> 8) | ((l1a & 0xFFFF) << 16);
+                ex3_u32[dst_base + 64 + lane] = (l1a >> 16) | (l1b << 8);
+            }
+
+            let base0 = b3_u16.len() as u32;
+            let m0_idx = (r * n_tiles + t0) * 2;
+            meta_u32[m0_idx] = f0;
+            meta_u32[m0_idx + 1] = base0;
+            for lane in 0..32 {
+                if ((f0 >> lane) & 1) != 0 {
+                    b3_u16.push(b3_0s[lane]);
+                }
+            }
+            if t1 < n_tiles {
+                let base1 = b3_u16.len() as u32;
+                let m1_idx = (r * n_tiles + t1) * 2;
+                meta_u32[m1_idx] = f1;
+                meta_u32[m1_idx + 1] = base1;
+                for lane in 0..32 {
+                    if ((f1 >> lane) & 1) != 0 {
+                        b3_u16.push(b3_1s[lane]);
+                    }
+                }
+            }
+        }
+    }
+
+    let nnz_b3 = b3_u16.len();
+    let mut ex3 = Vec::with_capacity(ex3_u32.len() * 4);
+    for &w in &ex3_u32 {
+        ex3.extend_from_slice(&w.to_le_bytes());
+    }
+    let mut meta = Vec::with_capacity(meta_u32.len() * 4);
+    for &w in &meta_u32 {
+        meta.extend_from_slice(&w.to_le_bytes());
+    }
+    let mut b3 = Vec::with_capacity(nnz_b3.max(1) * 2);
+    if nnz_b3 == 0 {
+        b3.extend_from_slice(&0u16.to_le_bytes());
+    } else {
+        for &w in &b3_u16 {
+            b3.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    P11BEx { ex3, meta, b3, exp_lut: new_exp_lut, n_tiles, n_pairs, nnz_b3 }
+}
+
 impl P12Packed {
     pub fn into_blobs(self, dst_prefix: &str, rows: usize, cols: usize) -> Vec<P12TensorBlob> {
         let mut out = vec![
@@ -546,19 +701,53 @@ impl P12Packed {
                 dtype: "uint8",
                 shape: vec![rows as i64, cols as i64],
             },
-            P12TensorBlob {
+        ];
+        let mut final_lut = self.exp_lut;
+        if p11b_pack_enabled() && cols >= 1024 && (cols & 15) == 0 {
+            let p11 = convert_p12_ex_to_p11b(&self.ex, &self.exp_lut, rows, cols);
+            if p11.ex3.len() + p11.meta.len() + p11.b3.len() < self.ex.len() {
+                final_lut = p11.exp_lut;
+                let b3_len = (p11.b3.len() / 2) as i64;
+                out.push(P12TensorBlob {
+                    name: format!("{dst_prefix}.p11b_ex3"),
+                    bytes: p11.ex3,
+                    dtype: "uint8",
+                    shape: vec![rows as i64, (p11.n_pairs * 96 * 4) as i64],
+                });
+                out.push(P12TensorBlob {
+                    name: format!("{dst_prefix}.p11b_meta"),
+                    bytes: p11.meta,
+                    dtype: "uint8",
+                    shape: vec![rows as i64, (p11.n_tiles * 8) as i64],
+                });
+                out.push(P12TensorBlob {
+                    name: format!("{dst_prefix}.p11b_b3"),
+                    bytes: p11.b3,
+                    dtype: "uint8",
+                    shape: vec![b3_len * 2],
+                });
+            } else {
+                out.push(P12TensorBlob {
+                    name: format!("{dst_prefix}.p12_ex"),
+                    bytes: self.ex,
+                    dtype: "uint8",
+                    shape: vec![rows as i64, (cols / 2) as i64],
+                });
+            }
+        } else {
+            out.push(P12TensorBlob {
                 name: format!("{dst_prefix}.p12_ex"),
                 bytes: self.ex,
                 dtype: "uint8",
                 shape: vec![rows as i64, (cols / 2) as i64],
-            },
-            P12TensorBlob {
-                name: format!("{dst_prefix}.p12_lut"),
-                bytes: self.exp_lut.to_vec(),
-                dtype: "uint8",
-                shape: vec![16],
-            },
-        ];
+            });
+        }
+        out.push(P12TensorBlob {
+            name: format!("{dst_prefix}.p12_lut"),
+            bytes: final_lut.to_vec(),
+            dtype: "uint8",
+            shape: vec![16],
+        });
         if !self.ecol.is_empty() {
             let ne = self.ecol.len() as i64;
             out.push(P12TensorBlob {
@@ -596,12 +785,25 @@ pub fn pack_bf16_sharded_blobs(
         packed.push(pack_bf16_to_p12(buf, rows, cols)?);
     }
     let max_esc = packed.iter().map(|x| x.ecol.len()).max().unwrap_or(0);
+    let try_p11b = p11b_pack_enabled() && cols >= 1024 && (cols & 15) == 0;
+    let p11b_per_rank: Option<Vec<P11BEx>> = if try_p11b {
+        let v: Vec<P11BEx> = packed.iter().map(|x| convert_p12_ex_to_p11b(&x.ex, &x.exp_lut, rows, cols)).collect();
+        let max_b3_bytes = v.iter().map(|p| p.b3.len()).max().unwrap_or(2);
+        let p11_rank_bytes = v[0].ex3.len() + v[0].meta.len() + max_b3_bytes;
+        if p11_rank_bytes < packed[0].ex.len() { Some(v) } else { None }
+    } else {
+        None
+    };
     let (mut sm_r, mut ex_r, mut lut_r) = (Vec::with_capacity(tp), Vec::with_capacity(tp), Vec::with_capacity(tp));
     let (mut rp_r, mut ec_r, mut ev_r) = (Vec::with_capacity(tp), Vec::with_capacity(tp), Vec::with_capacity(tp));
-    for x in packed {
+    for (rk, x) in packed.into_iter().enumerate() {
         sm_r.push(x.sm);
-        ex_r.push(x.ex);
-        lut_r.push(x.exp_lut.to_vec());
+        if let Some(ref p11v) = p11b_per_rank {
+            lut_r.push(p11v[rk].exp_lut.to_vec());
+        } else {
+            ex_r.push(x.ex);
+            lut_r.push(x.exp_lut.to_vec());
+        }
         if max_esc > 0 {
             rp_r.push(i32_le_bytes(&x.rowptr, 0));
             ec_r.push(i32_le_bytes(&x.ecol, max_esc));
@@ -610,9 +812,25 @@ pub fn pack_bf16_sharded_blobs(
     }
     let mut out = vec![
         P12ShardedBlob { name: format!("{dst_prefix}.p12_sm"), dtype: "uint8", shape: vec![rows as i64, cols as i64], per_rank: sm_r },
-        P12ShardedBlob { name: format!("{dst_prefix}.p12_ex"), dtype: "uint8", shape: vec![rows as i64, (cols / 2) as i64], per_rank: ex_r },
-        P12ShardedBlob { name: format!("{dst_prefix}.p12_lut"), dtype: "uint8", shape: vec![16], per_rank: lut_r },
     ];
+    if let Some(p11v) = p11b_per_rank {
+        let n_tiles = p11v[0].n_tiles;
+        let n_pairs = p11v[0].n_pairs;
+        let max_b3_bytes = p11v.iter().map(|p| p.b3.len()).max().unwrap_or(2);
+        let (mut ex3_r, mut meta_r, mut b3_r) = (Vec::with_capacity(tp), Vec::with_capacity(tp), Vec::with_capacity(tp));
+        for mut p in p11v {
+            p.b3.resize(max_b3_bytes, 0);
+            ex3_r.push(p.ex3);
+            meta_r.push(p.meta);
+            b3_r.push(p.b3);
+        }
+        out.push(P12ShardedBlob { name: format!("{dst_prefix}.p11b_ex3"), dtype: "uint8", shape: vec![rows as i64, (n_pairs * 96 * 4) as i64], per_rank: ex3_r });
+        out.push(P12ShardedBlob { name: format!("{dst_prefix}.p11b_meta"), dtype: "uint8", shape: vec![rows as i64, (n_tiles * 8) as i64], per_rank: meta_r });
+        out.push(P12ShardedBlob { name: format!("{dst_prefix}.p11b_b3"), dtype: "uint8", shape: vec![max_b3_bytes as i64], per_rank: b3_r });
+    } else {
+        out.push(P12ShardedBlob { name: format!("{dst_prefix}.p12_ex"), dtype: "uint8", shape: vec![rows as i64, (cols / 2) as i64], per_rank: ex_r });
+    }
+    out.push(P12ShardedBlob { name: format!("{dst_prefix}.p12_lut"), dtype: "uint8", shape: vec![16], per_rank: lut_r });
     if max_esc > 0 {
         out.push(P12ShardedBlob { name: format!("{dst_prefix}.p12_rowptr"), dtype: "int32", shape: vec![(rows + 1) as i64], per_rank: rp_r });
         out.push(P12ShardedBlob { name: format!("{dst_prefix}.p12_ecol"), dtype: "int32", shape: vec![max_esc as i64], per_rank: ec_r });

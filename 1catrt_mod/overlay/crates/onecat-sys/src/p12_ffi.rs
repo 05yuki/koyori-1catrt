@@ -24,6 +24,9 @@ pub struct OnecatGemmP12Desc {
     pub dp_slot1: [*mut c_void; 3],
     pub dp_push_gen: *const c_void,
     pub dp_world_size: i32,
+    pub p11b_ex3: *const c_void,
+    pub p11b_meta: *const c_void,
+    pub p11b_b3: *const c_void,
 }
 
 impl Default for OnecatGemmP12Desc {
@@ -48,6 +51,9 @@ impl Default for OnecatGemmP12Desc {
             dp_slot1: [std::ptr::null_mut(); 3],
             dp_push_gen: std::ptr::null(),
             dp_world_size: 0,
+            p11b_ex3: std::ptr::null(),
+            p11b_meta: std::ptr::null(),
+            p11b_b3: std::ptr::null(),
         }
     }
 }

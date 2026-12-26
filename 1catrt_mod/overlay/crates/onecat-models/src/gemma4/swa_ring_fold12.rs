@@ -207,6 +207,54 @@ impl Gemma4Buffers {
         }
         Ok(())
     }
+
+    /// Uploads sliding-window ring block table and `M = k + 2` slot mapping for `b = 1`
+    /// tree verify, returning `(sliding_slot_1, sliding_slot_extra)` for branch-2 compaction.
+    pub(super) fn upload_swa_ring_mtp_tree_verify_b1(
+        &self,
+        round: &crate::MtpRoundInput,
+        dst_stride: usize,
+        stream: OnecatStream,
+    ) -> Result<Option<(usize, usize)>> {
+        let (Some(d_bt), Some(d_sm)) = (
+            self.d_sliding_block_table.as_ref(),
+            self.d_sliding_slot_mapping.as_ref(),
+        ) else {
+            return Ok(None);
+        };
+        let ring = self.swa_ring_blocks_per_seq;
+        let bs = self.block_size as usize;
+        let k1 = (round.mtp_steps as usize) + 1;
+        let m = k1 + 1;
+        let src_stride = (round.max_blocks_per_seq as usize).min(dst_stride);
+        let mut bt = vec![self.sliding_dummy_kv_block; dst_stride];
+        let mut sm = vec![self.sliding_dummy_kv_block * self.block_size; m];
+        let raw_slot = round
+            .mtp_seq_slots
+            .first()
+            .copied()
+            .filter(|&v| v >= 0)
+            .or_else(|| round.state_slots.first().copied())
+            .unwrap_or(0);
+        let slot = raw_slot.max(0) as usize % self.swa_ring_slots.max(1);
+        let base = slot * ring;
+        for lb in 0..src_stride {
+            bt[lb] = (base + (lb % ring)) as i32;
+        }
+        let base_pos = round.base_kv_lens[0].max(0) as usize;
+        for j in 0..m {
+            let pos = base_pos + j;
+            let phys_blk = base + ((pos / bs) % ring);
+            sm[j] = (phys_blk * bs + (pos % bs)) as i32;
+        }
+        if !bt.is_empty() {
+            d_bt.copy_from_host_slice(&bt, stream)?;
+        }
+        if !sm.is_empty() {
+            d_sm.copy_from_host_slice(&sm, stream)?;
+        }
+        Ok(Some((sm[1] as usize, sm[k1] as usize)))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
