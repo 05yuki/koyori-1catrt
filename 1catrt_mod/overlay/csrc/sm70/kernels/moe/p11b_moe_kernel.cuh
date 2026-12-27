@@ -143,40 +143,40 @@ __global__ void __launch_bounds__(128, 8) k_p11b_moe_w13_act_t(
   for (int q = lane; q < n16; q += LANES) {
     const uint4 vg = p11b_ld_stream_u4(ag + q);
     const uint4 vu = p11b_ld_stream_u4(au + q);
-    uint2 cg, cu;
-    split_load16_pair_m(ex, ex_masks, eg + q, eu + q, cg, cu);
+    SplitRaw16 rg, ru;
+    split_load16_raw_pair_m(ex, ex_masks, eg + q, eu + q, rg, ru);
     if (q + LANES >= n16) p11b_pdl_trigger();
     const uint4 xv0 = p11b_ld_ca_u4(x8 + (q << 1));
     const uint4 xv1 = p11b_ld_ca_u4(x8 + (q << 1) + 1);
     if constexpr (!IS_BF16) {
       __half2 h0, h1, h2, h3;
-      p11b_decode4_h2(vg.x, cg.x & 0xFFFFu, lut, h0, h1);
-      p11b_decode4_h2(vg.y, cg.x >> 16, lut, h2, h3);
+      p11b_decode4_h2_raw(vg.x, rg.lo32 & 0xFFFu, rg.hi, lut, h0, h1);
+      p11b_decode4_h2_raw(vg.y, (rg.lo32 >> 12) & 0xFFFu, rg.hi >> 4, lut, h2, h3);
       acc_g = dot8_h2_u4(h0, h1, h2, h3, xv0, acc_g);
-      p11b_decode4_h2(vu.x, cu.x & 0xFFFFu, lut, h0, h1);
-      p11b_decode4_h2(vu.y, cu.x >> 16, lut, h2, h3);
+      p11b_decode4_h2_raw(vu.x, ru.lo32 & 0xFFFu, ru.hi, lut, h0, h1);
+      p11b_decode4_h2_raw(vu.y, (ru.lo32 >> 12) & 0xFFFu, ru.hi >> 4, lut, h2, h3);
       acc_u = dot8_h2_u4(h0, h1, h2, h3, xv0, acc_u);
 
-      p11b_decode4_h2(vg.z, cg.y & 0xFFFFu, lut, h0, h1);
-      p11b_decode4_h2(vg.w, cg.y >> 16, lut, h2, h3);
+      p11b_decode4_h2_raw(vg.z, (rg.lo32 >> 24) | ((rg.hi16 & 0xFu) << 8), rg.hi >> 8, lut, h0, h1);
+      p11b_decode4_h2_raw(vg.w, (rg.hi16 >> 4) & 0xFFFu, rg.hi >> 12, lut, h2, h3);
       acc_g = dot8_h2_u4(h0, h1, h2, h3, xv1, acc_g);
-      p11b_decode4_h2(vu.z, cu.y & 0xFFFFu, lut, h0, h1);
-      p11b_decode4_h2(vu.w, cu.y >> 16, lut, h2, h3);
+      p11b_decode4_h2_raw(vu.z, (ru.lo32 >> 24) | ((ru.hi16 & 0xFu) << 8), ru.hi >> 8, lut, h0, h1);
+      p11b_decode4_h2_raw(vu.w, (ru.hi16 >> 4) & 0xFFFu, ru.hi >> 12, lut, h2, h3);
       acc_u = dot8_h2_u4(h0, h1, h2, h3, xv1, acc_u);
     } else {
       float w0, w1, w2, w3, w4, w5, w6, w7;
-      p11b_decode4_f32(vg.x, cg.x & 0xFFFFu, lut, w0, w1, w2, w3);
-      p11b_decode4_f32(vg.y, cg.x >> 16, lut, w4, w5, w6, w7);
+      p11b_decode4_f32_raw(vg.x, rg.lo32 & 0xFFFu, rg.hi, lut, w0, w1, w2, w3);
+      p11b_decode4_f32_raw(vg.y, (rg.lo32 >> 12) & 0xFFFu, rg.hi >> 4, lut, w4, w5, w6, w7);
       acc_g = dot8_bf16_u4(w0, w1, w2, w3, w4, w5, w6, w7, xv0, acc_g);
-      p11b_decode4_f32(vu.x, cu.x & 0xFFFFu, lut, w0, w1, w2, w3);
-      p11b_decode4_f32(vu.y, cu.x >> 16, lut, w4, w5, w6, w7);
+      p11b_decode4_f32_raw(vu.x, ru.lo32 & 0xFFFu, ru.hi, lut, w0, w1, w2, w3);
+      p11b_decode4_f32_raw(vu.y, (ru.lo32 >> 12) & 0xFFFu, ru.hi >> 4, lut, w4, w5, w6, w7);
       acc_u = dot8_bf16_u4(w0, w1, w2, w3, w4, w5, w6, w7, xv0, acc_u);
 
-      p11b_decode4_f32(vg.z, cg.y & 0xFFFFu, lut, w0, w1, w2, w3);
-      p11b_decode4_f32(vg.w, cg.y >> 16, lut, w4, w5, w6, w7);
+      p11b_decode4_f32_raw(vg.z, (rg.lo32 >> 24) | ((rg.hi16 & 0xFu) << 8), rg.hi >> 8, lut, w0, w1, w2, w3);
+      p11b_decode4_f32_raw(vg.w, (rg.hi16 >> 4) & 0xFFFu, rg.hi >> 12, lut, w4, w5, w6, w7);
       acc_g = dot8_bf16_u4(w0, w1, w2, w3, w4, w5, w6, w7, xv1, acc_g);
-      p11b_decode4_f32(vu.z, cu.y & 0xFFFFu, lut, w0, w1, w2, w3);
-      p11b_decode4_f32(vu.w, cu.y >> 16, lut, w4, w5, w6, w7);
+      p11b_decode4_f32_raw(vu.z, (ru.lo32 >> 24) | ((ru.hi16 & 0xFu) << 8), ru.hi >> 8, lut, w0, w1, w2, w3);
+      p11b_decode4_f32_raw(vu.w, (ru.hi16 >> 4) & 0xFFFu, ru.hi >> 12, lut, w4, w5, w6, w7);
       acc_u = dot8_bf16_u4(w0, w1, w2, w3, w4, w5, w6, w7, xv1, acc_u);
     }
   }
@@ -247,24 +247,24 @@ __global__ void __launch_bounds__(128, 8) k_p11b_moe_w2_reduce_t(
     float acc = 0.f;
     for (int q = lane; q < n16; q += LANES) {
       const uint4 v4 = p11b_ld_stream_u4(a16 + q);
-      const uint2 c2 = split_load16_m(ex, ex_masks, e16 + q);
+      const SplitRaw16 rw = split_load16_raw_m(ex, ex_masks, e16 + q);
       const uint4 xv0 = p11b_ld_ca_u4(m8 + (q << 1));
       const uint4 xv1 = p11b_ld_ca_u4(m8 + (q << 1) + 1);
       if constexpr (!IS_BF16) {
         __half2 h0, h1, h2, h3;
-        p11b_decode4_h2(v4.x, c2.x & 0xFFFFu, lut, h0, h1);
-        p11b_decode4_h2(v4.y, c2.x >> 16, lut, h2, h3);
+        p11b_decode4_h2_raw(v4.x, rw.lo32 & 0xFFFu, rw.hi, lut, h0, h1);
+        p11b_decode4_h2_raw(v4.y, (rw.lo32 >> 12) & 0xFFFu, rw.hi >> 4, lut, h2, h3);
         acc = dot8_h2_u4(h0, h1, h2, h3, xv0, acc);
-        p11b_decode4_h2(v4.z, c2.y & 0xFFFFu, lut, h0, h1);
-        p11b_decode4_h2(v4.w, c2.y >> 16, lut, h2, h3);
+        p11b_decode4_h2_raw(v4.z, (rw.lo32 >> 24) | ((rw.hi16 & 0xFu) << 8), rw.hi >> 8, lut, h0, h1);
+        p11b_decode4_h2_raw(v4.w, (rw.hi16 >> 4) & 0xFFFu, rw.hi >> 12, lut, h2, h3);
         acc = dot8_h2_u4(h0, h1, h2, h3, xv1, acc);
       } else {
         float w0, w1, w2, w3, w4, w5, w6, w7;
-        p11b_decode4_f32(v4.x, c2.x & 0xFFFFu, lut, w0, w1, w2, w3);
-        p11b_decode4_f32(v4.y, c2.x >> 16, lut, w4, w5, w6, w7);
+        p11b_decode4_f32_raw(v4.x, rw.lo32 & 0xFFFu, rw.hi, lut, w0, w1, w2, w3);
+        p11b_decode4_f32_raw(v4.y, (rw.lo32 >> 12) & 0xFFFu, rw.hi >> 4, lut, w4, w5, w6, w7);
         acc = dot8_bf16_u4(w0, w1, w2, w3, w4, w5, w6, w7, xv0, acc);
-        p11b_decode4_f32(v4.z, c2.y & 0xFFFFu, lut, w0, w1, w2, w3);
-        p11b_decode4_f32(v4.w, c2.y >> 16, lut, w4, w5, w6, w7);
+        p11b_decode4_f32_raw(v4.z, (rw.lo32 >> 24) | ((rw.hi16 & 0xFu) << 8), rw.hi >> 8, lut, w0, w1, w2, w3);
+        p11b_decode4_f32_raw(v4.w, (rw.hi16 >> 4) & 0xFFFu, rw.hi >> 12, lut, w4, w5, w6, w7);
         acc = dot8_bf16_u4(w0, w1, w2, w3, w4, w5, w6, w7, xv1, acc);
       }
     }
@@ -476,40 +476,40 @@ __global__ void __launch_bounds__(128, 6) k_p11b_moe_w13_grouped_t(
       for (int q = lane; q < n16; q += LANES) {
         const uint4 vg = p11b_ld_stream_u4(ag + q);
         const uint4 vu = p11b_ld_stream_u4(au + q);
-        uint2 cg, cu;
-        split_load16_pair_m(ex, ex_masks, eg + q, eu + q, cg, cu);
+        SplitRaw16 rg, ru;
+        split_load16_raw_pair_m(ex, ex_masks, eg + q, eu + q, rg, ru);
         if (last_tile && q + LANES >= n16) p11b_pdl_trigger();
         const uint4 xv0 = p11b_ld_ca_u4(x8 + (q << 1));
         const uint4 xv1 = p11b_ld_ca_u4(x8 + (q << 1) + 1);
         if constexpr (!IS_BF16) {
           __half2 h0, h1, h2, h3;
-          p11b_decode4_h2(vg.x, cg.x & 0xFFFFu, lut, h0, h1);
-          p11b_decode4_h2(vg.y, cg.x >> 16, lut, h2, h3);
+          p11b_decode4_h2_raw(vg.x, rg.lo32 & 0xFFFu, rg.hi, lut, h0, h1);
+          p11b_decode4_h2_raw(vg.y, (rg.lo32 >> 12) & 0xFFFu, rg.hi >> 4, lut, h2, h3);
           acc_g = dot8_h2_u4(h0, h1, h2, h3, xv0, acc_g);
-          p11b_decode4_h2(vu.x, cu.x & 0xFFFFu, lut, h0, h1);
-          p11b_decode4_h2(vu.y, cu.x >> 16, lut, h2, h3);
+          p11b_decode4_h2_raw(vu.x, ru.lo32 & 0xFFFu, ru.hi, lut, h0, h1);
+          p11b_decode4_h2_raw(vu.y, (ru.lo32 >> 12) & 0xFFFu, ru.hi >> 4, lut, h2, h3);
           acc_u = dot8_h2_u4(h0, h1, h2, h3, xv0, acc_u);
 
-          p11b_decode4_h2(vg.z, cg.y & 0xFFFFu, lut, h0, h1);
-          p11b_decode4_h2(vg.w, cg.y >> 16, lut, h2, h3);
+          p11b_decode4_h2_raw(vg.z, (rg.lo32 >> 24) | ((rg.hi16 & 0xFu) << 8), rg.hi >> 8, lut, h0, h1);
+          p11b_decode4_h2_raw(vg.w, (rg.hi16 >> 4) & 0xFFFu, rg.hi >> 12, lut, h2, h3);
           acc_g = dot8_h2_u4(h0, h1, h2, h3, xv1, acc_g);
-          p11b_decode4_h2(vu.z, cu.y & 0xFFFFu, lut, h0, h1);
-          p11b_decode4_h2(vu.w, cu.y >> 16, lut, h2, h3);
+          p11b_decode4_h2_raw(vu.z, (ru.lo32 >> 24) | ((ru.hi16 & 0xFu) << 8), ru.hi >> 8, lut, h0, h1);
+          p11b_decode4_h2_raw(vu.w, (ru.hi16 >> 4) & 0xFFFu, ru.hi >> 12, lut, h2, h3);
           acc_u = dot8_h2_u4(h0, h1, h2, h3, xv1, acc_u);
         } else {
           float w0, w1, w2, w3, w4, w5, w6, w7;
-          p11b_decode4_f32(vg.x, cg.x & 0xFFFFu, lut, w0, w1, w2, w3);
-          p11b_decode4_f32(vg.y, cg.x >> 16, lut, w4, w5, w6, w7);
+          p11b_decode4_f32_raw(vg.x, rg.lo32 & 0xFFFu, rg.hi, lut, w0, w1, w2, w3);
+          p11b_decode4_f32_raw(vg.y, (rg.lo32 >> 12) & 0xFFFu, rg.hi >> 4, lut, w4, w5, w6, w7);
           acc_g = dot8_bf16_u4(w0, w1, w2, w3, w4, w5, w6, w7, xv0, acc_g);
-          p11b_decode4_f32(vu.x, cu.x & 0xFFFFu, lut, w0, w1, w2, w3);
-          p11b_decode4_f32(vu.y, cu.x >> 16, lut, w4, w5, w6, w7);
+          p11b_decode4_f32_raw(vu.x, ru.lo32 & 0xFFFu, ru.hi, lut, w0, w1, w2, w3);
+          p11b_decode4_f32_raw(vu.y, (ru.lo32 >> 12) & 0xFFFu, ru.hi >> 4, lut, w4, w5, w6, w7);
           acc_u = dot8_bf16_u4(w0, w1, w2, w3, w4, w5, w6, w7, xv0, acc_u);
 
-          p11b_decode4_f32(vg.z, cg.y & 0xFFFFu, lut, w0, w1, w2, w3);
-          p11b_decode4_f32(vg.w, cg.y >> 16, lut, w4, w5, w6, w7);
+          p11b_decode4_f32_raw(vg.z, (rg.lo32 >> 24) | ((rg.hi16 & 0xFu) << 8), rg.hi >> 8, lut, w0, w1, w2, w3);
+          p11b_decode4_f32_raw(vg.w, (rg.hi16 >> 4) & 0xFFFu, rg.hi >> 12, lut, w4, w5, w6, w7);
           acc_g = dot8_bf16_u4(w0, w1, w2, w3, w4, w5, w6, w7, xv1, acc_g);
-          p11b_decode4_f32(vu.z, cu.y & 0xFFFFu, lut, w0, w1, w2, w3);
-          p11b_decode4_f32(vu.w, cu.y >> 16, lut, w4, w5, w6, w7);
+          p11b_decode4_f32_raw(vu.z, (ru.lo32 >> 24) | ((ru.hi16 & 0xFu) << 8), ru.hi >> 8, lut, w0, w1, w2, w3);
+          p11b_decode4_f32_raw(vu.w, (ru.hi16 >> 4) & 0xFFFu, ru.hi >> 12, lut, w4, w5, w6, w7);
           acc_u = dot8_bf16_u4(w0, w1, w2, w3, w4, w5, w6, w7, xv1, acc_u);
         }
       }
@@ -544,15 +544,15 @@ __global__ void __launch_bounds__(128, 6) k_p11b_moe_w13_grouped_t(
         for (int q = lane; q < n16; q += LANES) {
           const uint4 vg = p11b_ld_stream_u4(ag + q);
           const uint4 vu = p11b_ld_stream_u4(au + q);
-          uint2 cg, cu;
-          split_load16_pair_m(ex, ex_masks, eg + q, eu + q, cg, cu);
+          SplitRaw16 rg, ru;
+          split_load16_raw_pair_m(ex, ex_masks, eg + q, eu + q, rg, ru);
           if (last_tile && q + LANES >= n16) p11b_pdl_trigger();
           if constexpr (!IS_BF16) {
             __half2 wg0, wg1, wg2, wg3, wu0, wu1, wu2, wu3;
-            p11b_decode4_h2(vg.x, cg.x & 0xFFFFu, lut, wg0, wg1);
-            p11b_decode4_h2(vg.y, cg.x >> 16, lut, wg2, wg3);
-            p11b_decode4_h2(vu.x, cu.x & 0xFFFFu, lut, wu0, wu1);
-            p11b_decode4_h2(vu.y, cu.x >> 16, lut, wu2, wu3);
+            p11b_decode4_h2_raw(vg.x, rg.lo32 & 0xFFFu, rg.hi, lut, wg0, wg1);
+            p11b_decode4_h2_raw(vg.y, (rg.lo32 >> 12) & 0xFFFu, rg.hi >> 4, lut, wg2, wg3);
+            p11b_decode4_h2_raw(vu.x, ru.lo32 & 0xFFFu, ru.hi, lut, wu0, wu1);
+            p11b_decode4_h2_raw(vu.y, (ru.lo32 >> 12) & 0xFFFu, ru.hi >> 4, lut, wu2, wu3);
 #pragma unroll
             for (int p = 0; p < 4; ++p) {
               if (p < ng) {
@@ -561,10 +561,10 @@ __global__ void __launch_bounds__(128, 6) k_p11b_moe_w13_grouped_t(
                 au_acc[p] = dot8_h2_u4(wu0, wu1, wu2, wu3, xv, au_acc[p]);
               }
             }
-            p11b_decode4_h2(vg.z, cg.y & 0xFFFFu, lut, wg0, wg1);
-            p11b_decode4_h2(vg.w, cg.y >> 16, lut, wg2, wg3);
-            p11b_decode4_h2(vu.z, cu.y & 0xFFFFu, lut, wu0, wu1);
-            p11b_decode4_h2(vu.w, cu.y >> 16, lut, wu2, wu3);
+            p11b_decode4_h2_raw(vg.z, (rg.lo32 >> 24) | ((rg.hi16 & 0xFu) << 8), rg.hi >> 8, lut, wg0, wg1);
+            p11b_decode4_h2_raw(vg.w, (rg.hi16 >> 4) & 0xFFFu, rg.hi >> 12, lut, wg2, wg3);
+            p11b_decode4_h2_raw(vu.z, (ru.lo32 >> 24) | ((ru.hi16 & 0xFu) << 8), ru.hi >> 8, lut, wu0, wu1);
+            p11b_decode4_h2_raw(vu.w, (ru.hi16 >> 4) & 0xFFFu, ru.hi >> 12, lut, wu2, wu3);
 #pragma unroll
             for (int p = 0; p < 4; ++p) {
               if (p < ng) {
@@ -575,15 +575,15 @@ __global__ void __launch_bounds__(128, 6) k_p11b_moe_w13_grouped_t(
             }
           } else {
             const uint32_t vgs[4] = {vg.x, vg.y, vg.z, vg.w};
-            const uint32_t cgs[4] = {cg.x & 0xFFFFu, cg.x >> 16, cg.y & 0xFFFFu, cg.y >> 16};
+            const uint32_t v12g[4] = {rg.lo32 & 0xFFFu, (rg.lo32 >> 12) & 0xFFFu, (rg.lo32 >> 24) | ((rg.hi16 & 0xFu) << 8), (rg.hi16 >> 4) & 0xFFFu};
             const uint32_t vus[4] = {vu.x, vu.y, vu.z, vu.w};
-            const uint32_t cus[4] = {cu.x & 0xFFFFu, cu.x >> 16, cu.y & 0xFFFFu, cu.y >> 16};
+            const uint32_t v12u[4] = {ru.lo32 & 0xFFFu, (ru.lo32 >> 12) & 0xFFFu, (ru.lo32 >> 24) | ((ru.hi16 & 0xFu) << 8), (ru.hi16 >> 4) & 0xFFFu};
             const int h4 = H >> 2;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
               float wg0, wg1, wg2, wg3, wu0, wu1, wu2, wu3;
-              p11b_decode4_f32(vgs[j], cgs[j], lut, wg0, wg1, wg2, wg3);
-              p11b_decode4_f32(vus[j], cus[j], lut, wu0, wu1, wu2, wu3);
+              p11b_decode4_f32_raw(vgs[j], v12g[j], rg.hi >> (j << 2), lut, wg0, wg1, wg2, wg3);
+              p11b_decode4_f32_raw(vus[j], v12u[j], ru.hi >> (j << 2), lut, wu0, wu1, wu2, wu3);
               const int col4 = (q << 2) + j;
 #pragma unroll
               for (int p = 0; p < 4; ++p) {
@@ -707,25 +707,25 @@ __global__ void __launch_bounds__(128, 6) k_p11b_moe_w2_grouped_t(
       float acc = 0.f;
       for (int q = lane; q < n16; q += LANES) {
         const uint4 v4 = p11b_ld_stream_u4(a16 + q);
-        const uint2 c2 = split_load16_m(ex, ex_masks, e16 + q);
+        const SplitRaw16 rw = split_load16_raw_m(ex, ex_masks, e16 + q);
         if (last_tile && q + LANES >= n16) p11b_pdl_trigger();
         const uint4 xv0 = p11b_ld_ca_u4(m8 + (q << 1));
         const uint4 xv1 = p11b_ld_ca_u4(m8 + (q << 1) + 1);
         if constexpr (!IS_BF16) {
           __half2 h0, h1, h2, h3;
-          p11b_decode4_h2(v4.x, c2.x & 0xFFFFu, lut, h0, h1);
-          p11b_decode4_h2(v4.y, c2.x >> 16, lut, h2, h3);
+          p11b_decode4_h2_raw(v4.x, rw.lo32 & 0xFFFu, rw.hi, lut, h0, h1);
+          p11b_decode4_h2_raw(v4.y, (rw.lo32 >> 12) & 0xFFFu, rw.hi >> 4, lut, h2, h3);
           acc = dot8_h2_u4(h0, h1, h2, h3, xv0, acc);
-          p11b_decode4_h2(v4.z, c2.y & 0xFFFFu, lut, h0, h1);
-          p11b_decode4_h2(v4.w, c2.y >> 16, lut, h2, h3);
+          p11b_decode4_h2_raw(v4.z, (rw.lo32 >> 24) | ((rw.hi16 & 0xFu) << 8), rw.hi >> 8, lut, h0, h1);
+          p11b_decode4_h2_raw(v4.w, (rw.hi16 >> 4) & 0xFFFu, rw.hi >> 12, lut, h2, h3);
           acc = dot8_h2_u4(h0, h1, h2, h3, xv1, acc);
         } else {
           float w0, w1, w2, w3, w4, w5, w6, w7;
-          p11b_decode4_f32(v4.x, c2.x & 0xFFFFu, lut, w0, w1, w2, w3);
-          p11b_decode4_f32(v4.y, c2.x >> 16, lut, w4, w5, w6, w7);
+          p11b_decode4_f32_raw(v4.x, rw.lo32 & 0xFFFu, rw.hi, lut, w0, w1, w2, w3);
+          p11b_decode4_f32_raw(v4.y, (rw.lo32 >> 12) & 0xFFFu, rw.hi >> 4, lut, w4, w5, w6, w7);
           acc = dot8_bf16_u4(w0, w1, w2, w3, w4, w5, w6, w7, xv0, acc);
-          p11b_decode4_f32(v4.z, c2.y & 0xFFFFu, lut, w0, w1, w2, w3);
-          p11b_decode4_f32(v4.w, c2.y >> 16, lut, w4, w5, w6, w7);
+          p11b_decode4_f32_raw(v4.z, (rw.lo32 >> 24) | ((rw.hi16 & 0xFu) << 8), rw.hi >> 8, lut, w0, w1, w2, w3);
+          p11b_decode4_f32_raw(v4.w, (rw.hi16 >> 4) & 0xFFFu, rw.hi >> 12, lut, w4, w5, w6, w7);
           acc = dot8_bf16_u4(w0, w1, w2, w3, w4, w5, w6, w7, xv1, acc);
         }
       }
@@ -751,12 +751,12 @@ __global__ void __launch_bounds__(128, 6) k_p11b_moe_w2_grouped_t(
       float acc[4] = {0.f, 0.f, 0.f, 0.f};
       for (int q = lane; q < n16; q += LANES) {
         const uint4 v4 = p11b_ld_stream_u4(a16 + q);
-        const uint2 c2 = split_load16_m(ex, ex_masks, e16 + q);
+        const SplitRaw16 rw = split_load16_raw_m(ex, ex_masks, e16 + q);
         if (last_tile && q + LANES >= n16) p11b_pdl_trigger();
         if constexpr (!IS_BF16) {
           __half2 h0, h1, h2, h3;
-          p11b_decode4_h2(v4.x, c2.x & 0xFFFFu, lut, h0, h1);
-          p11b_decode4_h2(v4.y, c2.x >> 16, lut, h2, h3);
+          p11b_decode4_h2_raw(v4.x, rw.lo32 & 0xFFFu, rw.hi, lut, h0, h1);
+          p11b_decode4_h2_raw(v4.y, (rw.lo32 >> 12) & 0xFFFu, rw.hi >> 4, lut, h2, h3);
 #pragma unroll
           for (int p = 0; p < 4; ++p) {
             if (p < ng) {
@@ -764,8 +764,8 @@ __global__ void __launch_bounds__(128, 6) k_p11b_moe_w2_grouped_t(
               acc[p] = dot8_h2_u4(h0, h1, h2, h3, xv, acc[p]);
             }
           }
-          p11b_decode4_h2(v4.z, c2.y & 0xFFFFu, lut, h0, h1);
-          p11b_decode4_h2(v4.w, c2.y >> 16, lut, h2, h3);
+          p11b_decode4_h2_raw(v4.z, (rw.lo32 >> 24) | ((rw.hi16 & 0xFu) << 8), rw.hi >> 8, lut, h0, h1);
+          p11b_decode4_h2_raw(v4.w, (rw.hi16 >> 4) & 0xFFFu, rw.hi >> 12, lut, h2, h3);
 #pragma unroll
           for (int p = 0; p < 4; ++p) {
             if (p < ng) {
@@ -775,12 +775,12 @@ __global__ void __launch_bounds__(128, 6) k_p11b_moe_w2_grouped_t(
           }
         } else {
           const uint32_t vs[4] = {v4.x, v4.y, v4.z, v4.w};
-          const uint32_t cs[4] = {c2.x & 0xFFFFu, c2.x >> 16, c2.y & 0xFFFFu, c2.y >> 16};
+          const uint32_t v12s[4] = {rw.lo32 & 0xFFFu, (rw.lo32 >> 12) & 0xFFFu, (rw.lo32 >> 24) | ((rw.hi16 & 0xFu) << 8), (rw.hi16 >> 4) & 0xFFFu};
           const int n4 = N >> 2;
 #pragma unroll
           for (int j = 0; j < 4; ++j) {
             float w0, w1, w2, w3;
-            p11b_decode4_f32(vs[j], cs[j], lut, w0, w1, w2, w3);
+            p11b_decode4_f32_raw(vs[j], v12s[j], rw.hi >> (j << 2), lut, w0, w1, w2, w3);
             const int col4 = (q << 2) + j;
 #pragma unroll
             for (int p = 0; p < 4; ++p) {
@@ -1181,7 +1181,7 @@ __global__ void __launch_bounds__(256, 4) k_moe_gather_reduce_h16(
 #if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 700)
 
 template <bool MULTI_WINDOW>
-__global__ void __launch_bounds__(256, 3) k_p11b_moe_w13_act_wmma_h16(
+__global__ void __launch_bounds__(256, MULTI_WINDOW ? 3 : 2) k_p11b_moe_w13_act_wmma_h16(
     const uint8_t* __restrict__ w13_sm,
     const uint8_t* __restrict__ w13_ex,
     const int* __restrict__ w13_rowptr,
@@ -1259,40 +1259,80 @@ __global__ void __launch_bounds__(256, 3) k_p11b_moe_w13_act_wmma_h16(
 
   if constexpr (!MULTI_WINDOW) {
     const int lut_shift = p11b_compute_lut_h16_shift(lut_raw);
-    const P11BLut4 lut = p11b_shift_lut4(lut_raw, lut_shift);
+    const P11BLut4 lut_s = p11b_shift_lut4(lut_raw, lut_shift);
+    const bool direct_fp16 = p11b_lut_all_normal_or_zero_fp16(lut_s);
+    const P11BLut4 lut_use = direct_fp16 ? p11b_lut_to_direct_fp16(lut_s) : lut_s;
     const float inv_scale = (lut_shift == 0) ? 1.0f : p11b_pow2_f32(-lut_shift);
 
-    for (int k = 0; k < H; k += 64) {
+    const int mr_pad = (cnt + 15) & ~15;
+    auto load_reg = [&](int k, uint4 xv[4], uint4& sv, SplitRaw16& rw) {
       const int k_rem = H - k;
       const bool xk_ok = (xm_k < k_rem);
       #pragma unroll
       for (int step = 0; step < 4; ++step) {
         const int mr = xm_row0 + (step << 5);
-        if (mr < cnt && xk_ok) {
-          *reinterpret_cast<uint4*>(&smem.tile.x[mr][xm_k]) =
-              __ldg(reinterpret_cast<const uint4*>(x_sorted + (size_t)(st + mr) * H + k + xm_k));
-        } else {
-          *reinterpret_cast<uint4*>(&smem.tile.x[mr][xm_k]) = make_uint4(0u, 0u, 0u, 0u);
+        xv[step] = (mr < cnt && xk_ok)
+            ? __ldg(reinterpret_cast<const uint4*>(x_sorted + (size_t)(st + mr) * H + k + xm_k))
+            : make_uint4(0u, 0u, 0u, 0u);
+      }
+      if (w_valid && (w_k < k_rem)) {
+        sv = p11b_ld_stream_u4(reinterpret_cast<const uint4*>(w_sm_ptr + k));
+        rw = split_load16_raw_ca_m(w_ex_ptr, w_ex_masks, (w_offset + k) >> 4);
+      } else {
+        sv = make_uint4(0u, 0u, 0u, 0u);
+        rw = SplitRaw16{0u, 0u, 0u};
+      }
+    };
+    auto store_smem = [&](int k, const uint4 xv[4], uint4 sv, SplitRaw16 rw) {
+      const int k_rem = H - k;
+      #pragma unroll
+      for (int step = 0; step < 4; ++step) {
+        const int mr = xm_row0 + (step << 5);
+        if (mr < mr_pad) {
+          *reinterpret_cast<uint4*>(&smem.tile.x[mr][xm_k]) = xv[step];
         }
       }
-
       if (w_valid && (w_k < k_rem)) {
-        const uint4 sv = p11b_ld_stream_u4(reinterpret_cast<const uint4*>(w_sm_ptr + k));
-        const uint2 ev = split_load16_m(w_ex_ptr, w_ex_masks, (w_offset + k) >> 4);
         __half2 h[8];
-        p11b_decode4_h2(sv.x, ev.x & 0xFFFFu, lut, h[0], h[1]);
-        p11b_decode4_h2(sv.y, ev.x >> 16, lut, h[2], h[3]);
-        p11b_decode4_h2(sv.z, ev.y & 0xFFFFu, lut, h[4], h[5]);
-        p11b_decode4_h2(sv.w, ev.y >> 16, lut, h[6], h[7]);
+        if (__builtin_expect(direct_fp16, 1)) {
+          if (__builtin_expect(rw.hi == 0u, 1)) {
+            p11b_decode4_h2_direct_fp16_nob3(sv.x, rw.lo32 & 0xFFFu, lut_use, h[0], h[1]);
+            p11b_decode4_h2_direct_fp16_nob3(sv.y, (rw.lo32 >> 12) & 0xFFFu, lut_use, h[2], h[3]);
+            p11b_decode4_h2_direct_fp16_nob3(sv.z, (rw.lo32 >> 24) | ((rw.hi16 & 0xFu) << 8), lut_use, h[4], h[5]);
+            p11b_decode4_h2_direct_fp16_nob3(sv.w, (rw.hi16 >> 4) & 0xFFFu, lut_use, h[6], h[7]);
+          } else {
+            p11b_decode4_h2_direct_fp16_raw(sv.x, rw.lo32 & 0xFFFu, rw.hi, lut_use, h[0], h[1]);
+            p11b_decode4_h2_direct_fp16_raw(sv.y, (rw.lo32 >> 12) & 0xFFFu, rw.hi >> 4, lut_use, h[2], h[3]);
+            p11b_decode4_h2_direct_fp16_raw(sv.z, (rw.lo32 >> 24) | ((rw.hi16 & 0xFu) << 8), rw.hi >> 8, lut_use, h[4], h[5]);
+            p11b_decode4_h2_direct_fp16_raw(sv.w, (rw.hi16 >> 4) & 0xFFFu, rw.hi >> 12, lut_use, h[6], h[7]);
+          }
+        } else {
+          p11b_decode4_h2_raw(sv.x, rw.lo32 & 0xFFFu, rw.hi, lut_use, h[0], h[1]);
+          p11b_decode4_h2_raw(sv.y, (rw.lo32 >> 12) & 0xFFFu, rw.hi >> 4, lut_use, h[2], h[3]);
+          p11b_decode4_h2_raw(sv.z, (rw.lo32 >> 24) | ((rw.hi16 & 0xFu) << 8), rw.hi >> 8, lut_use, h[4], h[5]);
+          p11b_decode4_h2_raw(sv.w, (rw.hi16 >> 4) & 0xFFFu, rw.hi >> 12, lut_use, h[6], h[7]);
+        }
         *reinterpret_cast<uint4*>(s_w_dst) = *reinterpret_cast<uint4*>(&h[0]);
         *reinterpret_cast<uint4*>(s_w_dst + 8) = *reinterpret_cast<uint4*>(&h[4]);
       } else {
         *reinterpret_cast<uint4*>(s_w_dst) = make_uint4(0u, 0u, 0u, 0u);
         *reinterpret_cast<uint4*>(s_w_dst + 8) = make_uint4(0u, 0u, 0u, 0u);
       }
+    };
 
-      __syncthreads();
+    uint4 xv[4];
+    uint4 sv;
+    SplitRaw16 rw;
+    load_reg(0, xv, sv, rw);
+    store_smem(0, xv, sv, rw);
+    __syncthreads();
 
+    for (int k = 0; k < H; k += 64) {
+      const int k_rem = H - k;
+      const bool has_next = (k + 64 < H);
+      if (has_next) {
+        load_reg(k + 64, xv, sv, rw);
+      }
       if (do_m0) {
         const int k_steps = (k_rem >= 64) ? 4 : (k_rem >> 4);
         #pragma unroll
@@ -1301,25 +1341,25 @@ __global__ void __launch_bounds__(256, 3) k_p11b_moe_w13_act_wmma_h16(
             const int ko = ks << 4;
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
             wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+            wmma::load_matrix_sync(fa, &smem.tile.x[m_off][ko], LD);
             wmma::load_matrix_sync(fb, &smem.tile.wg[n_off][ko], LD);
-            wmma::load_matrix_sync(fa, &smem.tile.x[m_off][ko], LD);
             wmma::mma_sync(acc_g[0], fa, fb, acc_g[0]);
-            if (do_m1) {
-              wmma::load_matrix_sync(fa, &smem.tile.x[m_off + 16][ko], LD);
-              wmma::mma_sync(acc_g[1], fa, fb, acc_g[1]);
-            }
             wmma::load_matrix_sync(fb, &smem.tile.wu[n_off][ko], LD);
-            wmma::load_matrix_sync(fa, &smem.tile.x[m_off][ko], LD);
             wmma::mma_sync(acc_u[0], fa, fb, acc_u[0]);
             if (do_m1) {
               wmma::load_matrix_sync(fa, &smem.tile.x[m_off + 16][ko], LD);
               wmma::mma_sync(acc_u[1], fa, fb, acc_u[1]);
+              wmma::load_matrix_sync(fb, &smem.tile.wg[n_off][ko], LD);
+              wmma::mma_sync(acc_g[1], fa, fb, acc_g[1]);
             }
           }
         }
       }
-
-      __syncthreads();
+      if (has_next) {
+        __syncthreads();
+        store_smem(k + 64, xv, sv, rw);
+        __syncthreads();
+      }
     }
 
     if (do_m0 && inv_scale != 1.0f) {
@@ -1361,12 +1401,12 @@ __global__ void __launch_bounds__(256, 3) k_p11b_moe_w13_act_wmma_h16(
 
         if (w_valid && (w_k < k_rem)) {
           const uint4 sv = p11b_ld_stream_u4(reinterpret_cast<const uint4*>(w_sm_ptr + k));
-          const uint2 ev = split_load16_m(w_ex_ptr, w_ex_masks, (w_offset + k) >> 4);
+          const SplitRaw16 rw = split_load16_raw_m(w_ex_ptr, w_ex_masks, (w_offset + k) >> 4);
           __half2 h[8];
-          p11b_decode4_h2(sv.x, ev.x & 0xFFFFu, lut, h[0], h[1]);
-          p11b_decode4_h2(sv.y, ev.x >> 16, lut, h[2], h[3]);
-          p11b_decode4_h2(sv.z, ev.y & 0xFFFFu, lut, h[4], h[5]);
-          p11b_decode4_h2(sv.w, ev.y >> 16, lut, h[6], h[7]);
+          p11b_decode4_h2_raw(sv.x, rw.lo32 & 0xFFFu, rw.hi, lut, h[0], h[1]);
+          p11b_decode4_h2_raw(sv.y, (rw.lo32 >> 12) & 0xFFFu, rw.hi >> 4, lut, h[2], h[3]);
+          p11b_decode4_h2_raw(sv.z, (rw.lo32 >> 24) | ((rw.hi16 & 0xFu) << 8), rw.hi >> 8, lut, h[4], h[5]);
+          p11b_decode4_h2_raw(sv.w, (rw.hi16 >> 4) & 0xFFFu, rw.hi >> 12, lut, h[6], h[7]);
           *reinterpret_cast<uint4*>(s_w_dst) = *reinterpret_cast<uint4*>(&h[0]);
           *reinterpret_cast<uint4*>(s_w_dst + 8) = *reinterpret_cast<uint4*>(&h[4]);
         } else {
@@ -1542,31 +1582,50 @@ __global__ void __launch_bounds__(256, 3) k_p11b_moe_w2_wmma_h16(
 
   if constexpr (!MULTI_WINDOW) {
     const int lut_shift = p11b_compute_lut_h16_shift(lut_raw);
-    const P11BLut4 lut = p11b_shift_lut4(lut_raw, lut_shift);
+    const P11BLut4 lut_s = p11b_shift_lut4(lut_raw, lut_shift);
+    const bool direct_fp16 = p11b_lut_all_normal_or_zero_fp16(lut_s);
+    const P11BLut4 lut_use = direct_fp16 ? p11b_lut_to_direct_fp16(lut_s) : lut_s;
     const float inv_scale = (lut_shift == 0) ? 1.0f : p11b_pow2_f32(-lut_shift);
 
     for (int k = 0; k < N; k += 64) {
       const int k_rem = N - k;
       const bool ak_ok = (am_k < k_rem);
+      const int mr_pad = (cnt + 15) & ~15;
       #pragma unroll
       for (int step = 0; step < 4; ++step) {
         const int mr = am_row0 + (step << 5);
-        if (mr < cnt && ak_ok) {
-          *reinterpret_cast<uint4*>(&smem.tile.a[mr][am_k]) =
-              __ldg(reinterpret_cast<const uint4*>(act_sorted + (size_t)(st + mr) * N + k + am_k));
-        } else {
-          *reinterpret_cast<uint4*>(&smem.tile.a[mr][am_k]) = make_uint4(0u, 0u, 0u, 0u);
+        if (mr < mr_pad) {
+          if (mr < cnt && ak_ok) {
+            *reinterpret_cast<uint4*>(&smem.tile.a[mr][am_k]) =
+                __ldg(reinterpret_cast<const uint4*>(act_sorted + (size_t)(st + mr) * N + k + am_k));
+          } else {
+            *reinterpret_cast<uint4*>(&smem.tile.a[mr][am_k]) = make_uint4(0u, 0u, 0u, 0u);
+          }
         }
       }
 
       if (w_valid && (w_k < k_rem)) {
         const uint4 sv = p11b_ld_stream_u4(reinterpret_cast<const uint4*>(w_sm_ptr + k));
-        const uint2 ev = split_load16_m(w_ex_ptr, w_ex_masks, (w_offset + k) >> 4);
+        const SplitRaw16 rw = split_load16_raw_ca_m(w_ex_ptr, w_ex_masks, (w_offset + k) >> 4);
         __half2 h[8];
-        p11b_decode4_h2(sv.x, ev.x & 0xFFFFu, lut, h[0], h[1]);
-        p11b_decode4_h2(sv.y, ev.x >> 16, lut, h[2], h[3]);
-        p11b_decode4_h2(sv.z, ev.y & 0xFFFFu, lut, h[4], h[5]);
-        p11b_decode4_h2(sv.w, ev.y >> 16, lut, h[6], h[7]);
+        if (__builtin_expect(direct_fp16, 1)) {
+          if (__builtin_expect(rw.hi == 0u, 1)) {
+            p11b_decode4_h2_direct_fp16_nob3(sv.x, rw.lo32 & 0xFFFu, lut_use, h[0], h[1]);
+            p11b_decode4_h2_direct_fp16_nob3(sv.y, (rw.lo32 >> 12) & 0xFFFu, lut_use, h[2], h[3]);
+            p11b_decode4_h2_direct_fp16_nob3(sv.z, (rw.lo32 >> 24) | ((rw.hi16 & 0xFu) << 8), lut_use, h[4], h[5]);
+            p11b_decode4_h2_direct_fp16_nob3(sv.w, (rw.hi16 >> 4) & 0xFFFu, lut_use, h[6], h[7]);
+          } else {
+            p11b_decode4_h2_direct_fp16_raw(sv.x, rw.lo32 & 0xFFFu, rw.hi, lut_use, h[0], h[1]);
+            p11b_decode4_h2_direct_fp16_raw(sv.y, (rw.lo32 >> 12) & 0xFFFu, rw.hi >> 4, lut_use, h[2], h[3]);
+            p11b_decode4_h2_direct_fp16_raw(sv.z, (rw.lo32 >> 24) | ((rw.hi16 & 0xFu) << 8), rw.hi >> 8, lut_use, h[4], h[5]);
+            p11b_decode4_h2_direct_fp16_raw(sv.w, (rw.hi16 >> 4) & 0xFFFu, rw.hi >> 12, lut_use, h[6], h[7]);
+          }
+        } else {
+          p11b_decode4_h2_raw(sv.x, rw.lo32 & 0xFFFu, rw.hi, lut_use, h[0], h[1]);
+          p11b_decode4_h2_raw(sv.y, (rw.lo32 >> 12) & 0xFFFu, rw.hi >> 4, lut_use, h[2], h[3]);
+          p11b_decode4_h2_raw(sv.z, (rw.lo32 >> 24) | ((rw.hi16 & 0xFu) << 8), rw.hi >> 8, lut_use, h[4], h[5]);
+          p11b_decode4_h2_raw(sv.w, (rw.hi16 >> 4) & 0xFFFu, rw.hi >> 12, lut_use, h[6], h[7]);
+        }
         *reinterpret_cast<uint4*>(s_w_dst) = *reinterpret_cast<uint4*>(&h[0]);
         *reinterpret_cast<uint4*>(s_w_dst + 8) = *reinterpret_cast<uint4*>(&h[4]);
       } else {
@@ -1584,19 +1643,16 @@ __global__ void __launch_bounds__(256, 3) k_p11b_moe_w2_wmma_h16(
             const int ko = ks << 4;
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
             wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+            wmma::load_matrix_sync(fa, &smem.tile.a[m_off][ko], LD);
             wmma::load_matrix_sync(fb, &smem.tile.w[h_off][ko], LD);
-            wmma::load_matrix_sync(fa, &smem.tile.a[m_off][ko], LD);
             wmma::mma_sync(acc[0][0], fa, fb, acc[0][0]);
-            if (do_m1) {
-              wmma::load_matrix_sync(fa, &smem.tile.a[m_off + 16][ko], LD);
-              wmma::mma_sync(acc[1][0], fa, fb, acc[1][0]);
-            }
             wmma::load_matrix_sync(fb, &smem.tile.w[h_off + 16][ko], LD);
-            wmma::load_matrix_sync(fa, &smem.tile.a[m_off][ko], LD);
             wmma::mma_sync(acc[0][1], fa, fb, acc[0][1]);
             if (do_m1) {
               wmma::load_matrix_sync(fa, &smem.tile.a[m_off + 16][ko], LD);
               wmma::mma_sync(acc[1][1], fa, fb, acc[1][1]);
+              wmma::load_matrix_sync(fb, &smem.tile.w[h_off][ko], LD);
+              wmma::mma_sync(acc[1][0], fa, fb, acc[1][0]);
             }
           }
         }
@@ -1643,12 +1699,12 @@ __global__ void __launch_bounds__(256, 3) k_p11b_moe_w2_wmma_h16(
 
         if (w_valid && (w_k < k_rem)) {
           const uint4 sv = p11b_ld_stream_u4(reinterpret_cast<const uint4*>(w_sm_ptr + k));
-          const uint2 ev = split_load16_m(w_ex_ptr, w_ex_masks, (w_offset + k) >> 4);
+          const SplitRaw16 rw = split_load16_raw_m(w_ex_ptr, w_ex_masks, (w_offset + k) >> 4);
           __half2 h[8];
-          p11b_decode4_h2(sv.x, ev.x & 0xFFFFu, lut, h[0], h[1]);
-          p11b_decode4_h2(sv.y, ev.x >> 16, lut, h[2], h[3]);
-          p11b_decode4_h2(sv.z, ev.y & 0xFFFFu, lut, h[4], h[5]);
-          p11b_decode4_h2(sv.w, ev.y >> 16, lut, h[6], h[7]);
+          p11b_decode4_h2_raw(sv.x, rw.lo32 & 0xFFFu, rw.hi, lut, h[0], h[1]);
+          p11b_decode4_h2_raw(sv.y, (rw.lo32 >> 12) & 0xFFFu, rw.hi >> 4, lut, h[2], h[3]);
+          p11b_decode4_h2_raw(sv.z, (rw.lo32 >> 24) | ((rw.hi16 & 0xFu) << 8), rw.hi >> 8, lut, h[4], h[5]);
+          p11b_decode4_h2_raw(sv.w, (rw.hi16 >> 4) & 0xFFFu, rw.hi >> 12, lut, h[6], h[7]);
           *reinterpret_cast<uint4*>(s_w_dst) = *reinterpret_cast<uint4*>(&h[0]);
           *reinterpret_cast<uint4*>(s_w_dst + 8) = *reinterpret_cast<uint4*>(&h[4]);
         } else {
@@ -1743,6 +1799,384 @@ __global__ void __launch_bounds__(256, 3) k_p11b_moe_w2_wmma_h16(
       }
     }
     __syncwarp();
+  }
+}
+
+// ============================================================================
+// 5b. Full-Sector BK=128 MT=64 Fused WMMA Prefill Kernels (SM70)
+//     8 threads/row => 128B sm + 32B ex3 full sectors (-41% DRAM traffic),
+//     34.8 KiB smem (2 CTAs/SM), half the __syncthreads() barriers, exact CSR escapes.
+//     Selected automatically when average tokens/expert <= 64.
+// ============================================================================
+__global__ void __launch_bounds__(256, 2) k_p11b_moe_w13_act_wmma_bk128_mt64(
+    const uint8_t* __restrict__ w13_sm,
+    const uint8_t* __restrict__ w13_ex,
+    const int* __restrict__ w13_rowptr,
+    const int* __restrict__ w13_ecol,
+    const float* __restrict__ w13_eval,
+    const uint8_t* __restrict__ w13_luts,
+    const __half* __restrict__ x_sorted,
+    const int* __restrict__ tile_e,
+    const int* __restrict__ tile_st,
+    const int* __restrict__ tile_cnt,
+    __half* __restrict__ act_sorted,
+    int N,
+    int H,
+    int act_type) {
+  const uint16_t* w_ex_masks = split_masks_ptr(w13_ex);
+  using namespace nvcuda;
+  constexpr int LD = 136;
+  __shared__ union {
+    struct {
+      __half x[64][LD];
+      __half wg[32][LD];
+      __half wu[32][LD];
+    } tile;
+    struct {
+      float g[8][16][16];
+      float u[8][16][16];
+    } ep;
+  } smem;
+
+  const int n_base = (int)blockIdx.x * 32;
+  const int tile_idx = (int)blockIdx.y;
+  const int cnt = __ldg(tile_cnt + tile_idx);
+  if (cnt <= 0) return;
+  const int e = __ldg(tile_e + tile_idx);
+  const int st = __ldg(tile_st + tile_idx);
+
+  const int tid = (int)threadIdx.x;
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+  const int warp_m = wid >> 1;   // 0..3 -> 16 rows each = 64 rows
+  const int warp_n = wid & 1;    // 0..1 -> 16 cols each = 32 cols
+  const int m_off = warp_m * 16;
+  const int n_off = warp_n * 16;
+
+  const P11BLut4 lut_raw = p11b_load_expert_lut4(w13_luts, e);
+  const int lut_shift = p11b_compute_lut_h16_shift(lut_raw);
+  const P11BLut4 lut_s = p11b_shift_lut4(lut_raw, lut_shift);
+  const bool direct_fp16 = p11b_lut_all_normal_or_zero_fp16(lut_s);
+  const P11BLut4 lut_use = direct_fp16 ? p11b_lut_to_direct_fp16(lut_s) : lut_s;
+  const float inv_scale = (lut_shift == 0) ? 1.0f : p11b_pow2_f32(-lut_shift);
+
+  const int xm_row0 = tid >> 4;        // 0..15
+  const int xm_k = (tid & 15) << 3;    // 0, 8, ..., 120
+  const int mr_pad = (cnt + 15) & ~15;
+
+  const int w_r = tid >> 3;            // 0..31
+  const int w_k = (tid & 7) << 4;      // 0, 16, ..., 112
+  const int w_n = n_base + w_r;
+  const bool w_valid = (w_n < N);
+  const int w_gr_g = e * (2 * N) + w_n;
+  const int w_gr_u = w_gr_g + N;
+  const uint8_t* w_sm_g = w13_sm + (size_t)w_gr_g * H + w_k;
+  const uint8_t* w_sm_u = w13_sm + (size_t)w_gr_u * H + w_k;
+  const size_t w_off_g = (size_t)w_gr_g * H + w_k;
+  const size_t w_off_u = (size_t)w_gr_u * H + w_k;
+
+  wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc_g, acc_u;
+  wmma::fill_fragment(acc_g, 0.0f);
+  wmma::fill_fragment(acc_u, 0.0f);
+  const bool do_m = (m_off < cnt);
+
+  for (int k = 0; k < H; k += 128) {
+    const int k_rem = H - k;
+    const bool xk_ok = (xm_k < k_rem);
+    #pragma unroll
+    for (int step = 0; step < 4; ++step) {
+      const int mr = xm_row0 + (step << 4);
+      if (mr < mr_pad) {
+        if (mr < cnt && xk_ok) {
+          *reinterpret_cast<uint4*>(&smem.tile.x[mr][xm_k]) =
+              __ldg(reinterpret_cast<const uint4*>(x_sorted + (size_t)(st + mr) * H + k + xm_k));
+        } else {
+          *reinterpret_cast<uint4*>(&smem.tile.x[mr][xm_k]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+      }
+    }
+
+    if (w_valid && (w_k < k_rem)) {
+      const uint4 svg = p11b_ld_stream_u4(reinterpret_cast<const uint4*>(w_sm_g + k));
+      const uint4 svu = p11b_ld_stream_u4(reinterpret_cast<const uint4*>(w_sm_u + k));
+      const SplitRaw16 rwg = split_load16_raw_ca_m(w13_ex, w_ex_masks, (w_off_g + k) >> 4);
+      const SplitRaw16 rwu = split_load16_raw_ca_m(w13_ex, w_ex_masks, (w_off_u + k) >> 4);
+      __half2 hg[8], hu[8];
+      if (__builtin_expect(direct_fp16, 1)) {
+        p11b_decode4_h2_direct_fp16_raw(svg.x, rwg.lo32 & 0xFFFu, rwg.hi, lut_use, hg[0], hg[1]);
+        p11b_decode4_h2_direct_fp16_raw(svg.y, (rwg.lo32 >> 12) & 0xFFFu, rwg.hi >> 4, lut_use, hg[2], hg[3]);
+        p11b_decode4_h2_direct_fp16_raw(svg.z, (rwg.lo32 >> 24) | ((rwg.hi16 & 0xFu) << 8), rwg.hi >> 8, lut_use, hg[4], hg[5]);
+        p11b_decode4_h2_direct_fp16_raw(svg.w, (rwg.hi16 >> 4) & 0xFFFu, rwg.hi >> 12, lut_use, hg[6], hg[7]);
+        p11b_decode4_h2_direct_fp16_raw(svu.x, rwu.lo32 & 0xFFFu, rwu.hi, lut_use, hu[0], hu[1]);
+        p11b_decode4_h2_direct_fp16_raw(svu.y, (rwu.lo32 >> 12) & 0xFFFu, rwu.hi >> 4, lut_use, hu[2], hu[3]);
+        p11b_decode4_h2_direct_fp16_raw(svu.z, (rwu.lo32 >> 24) | ((rwu.hi16 & 0xFu) << 8), rwu.hi >> 8, lut_use, hu[4], hu[5]);
+        p11b_decode4_h2_direct_fp16_raw(svu.w, (rwu.hi16 >> 4) & 0xFFFu, rwu.hi >> 12, lut_use, hu[6], hu[7]);
+      } else {
+        p11b_decode4_h2_raw(svg.x, rwg.lo32 & 0xFFFu, rwg.hi, lut_use, hg[0], hg[1]);
+        p11b_decode4_h2_raw(svg.y, (rwg.lo32 >> 12) & 0xFFFu, rwg.hi >> 4, lut_use, hg[2], hg[3]);
+        p11b_decode4_h2_raw(svg.z, (rwg.lo32 >> 24) | ((rwg.hi16 & 0xFu) << 8), rwg.hi >> 8, lut_use, hg[4], hg[5]);
+        p11b_decode4_h2_raw(svg.w, (rwg.hi16 >> 4) & 0xFFFu, rwg.hi >> 12, lut_use, hg[6], hg[7]);
+        p11b_decode4_h2_raw(svu.x, rwu.lo32 & 0xFFFu, rwu.hi, lut_use, hu[0], hu[1]);
+        p11b_decode4_h2_raw(svu.y, (rwu.lo32 >> 12) & 0xFFFu, rwu.hi >> 4, lut_use, hu[2], hu[3]);
+        p11b_decode4_h2_raw(svu.z, (rwu.lo32 >> 24) | ((rwu.hi16 & 0xFu) << 8), rwu.hi >> 8, lut_use, hu[4], hu[5]);
+        p11b_decode4_h2_raw(svu.w, (rwu.hi16 >> 4) & 0xFFFu, rwu.hi >> 12, lut_use, hu[6], hu[7]);
+      }
+      *reinterpret_cast<uint4*>(&smem.tile.wg[w_r][w_k]) = *reinterpret_cast<uint4*>(&hg[0]);
+      *reinterpret_cast<uint4*>(&smem.tile.wg[w_r][w_k + 8]) = *reinterpret_cast<uint4*>(&hg[4]);
+      *reinterpret_cast<uint4*>(&smem.tile.wu[w_r][w_k]) = *reinterpret_cast<uint4*>(&hu[0]);
+      *reinterpret_cast<uint4*>(&smem.tile.wu[w_r][w_k + 8]) = *reinterpret_cast<uint4*>(&hu[4]);
+    } else {
+      *reinterpret_cast<uint4*>(&smem.tile.wg[w_r][w_k]) = make_uint4(0u, 0u, 0u, 0u);
+      *reinterpret_cast<uint4*>(&smem.tile.wg[w_r][w_k + 8]) = make_uint4(0u, 0u, 0u, 0u);
+      *reinterpret_cast<uint4*>(&smem.tile.wu[w_r][w_k]) = make_uint4(0u, 0u, 0u, 0u);
+      *reinterpret_cast<uint4*>(&smem.tile.wu[w_r][w_k + 8]) = make_uint4(0u, 0u, 0u, 0u);
+    }
+
+    __syncthreads();
+
+    if (do_m) {
+      const int k_steps = (k_rem >= 128) ? 8 : (k_rem >> 4);
+      #pragma unroll
+      for (int ks = 0; ks < 8; ++ks) {
+        if (ks < k_steps) {
+          const int ko = ks << 4;
+          wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+          wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+          wmma::load_matrix_sync(fa, &smem.tile.x[m_off][ko], LD);
+          wmma::load_matrix_sync(fb, &smem.tile.wg[n_off][ko], LD);
+          wmma::mma_sync(acc_g, fa, fb, acc_g);
+          wmma::load_matrix_sync(fb, &smem.tile.wu[n_off][ko], LD);
+          wmma::mma_sync(acc_u, fa, fb, acc_u);
+        }
+      }
+    }
+
+    __syncthreads();
+  }
+
+  if (!do_m) return;
+
+  if (inv_scale != 1.0f) {
+    #pragma unroll
+    for (int ti = 0; ti < acc_g.num_elements; ++ti) {
+      acc_g.x[ti] *= inv_scale;
+      acc_u.x[ti] *= inv_scale;
+    }
+  }
+
+  int es = 0, ee = 0;
+  const int rn_lane = lane & 15;
+  const int n_lane = n_base + n_off + rn_lane;
+  if (w13_rowptr != nullptr && n_lane < N) {
+    const int gr = e * (2 * N) + ((lane >= 16) ? N : 0) + n_lane;
+    es = __ldg(w13_rowptr + gr);
+    ee = __ldg(w13_rowptr + gr + 1);
+  }
+  const bool warp_has_esc = (__any_sync(0xFFFFFFFFu, es < ee) != 0);
+
+  wmma::store_matrix_sync(&smem.ep.g[wid][0][0], acc_g, 16, wmma::mem_row_major);
+  wmma::store_matrix_sync(&smem.ep.u[wid][0][0], acc_u, 16, wmma::mem_row_major);
+  __syncwarp();
+
+  if (warp_has_esc) {
+    if (es < ee) {
+      float (*ep_dst)[16] = (lane < 16) ? smem.ep.g[wid] : smem.ep.u[wid];
+      for (int i = es; i < ee; ++i) {
+        const int col = __ldg(w13_ecol + i);
+        const float ev = __ldg(w13_eval + i);
+        for (int lm = 0; lm < 16; ++lm) {
+          if (m_off + lm < cnt) {
+            const float xv = __half2float(__ldg(x_sorted + (size_t)(st + m_off + lm) * H + col));
+            ep_dst[lm][rn_lane] = fmaf(ev, xv, ep_dst[lm][rn_lane]);
+          }
+        }
+      }
+    }
+    __syncwarp();
+  }
+
+  if (n_lane < N) {
+    #pragma unroll
+    for (int lm = (lane >> 4); lm < 16; lm += 2) {
+      const int m = m_off + lm;
+      if (m < cnt) {
+        const float g = smem.ep.g[wid][lm][rn_lane];
+        const float u = smem.ep.u[wid][lm][rn_lane];
+        act_sorted[(size_t)(st + m) * N + n_lane] = __float2half(apply_moe_act(g, act_type) * u);
+      }
+    }
+  }
+}
+
+__global__ void __launch_bounds__(256, 2) k_p11b_moe_w2_wmma_bk128_mt64(
+    const uint8_t* __restrict__ w2_sm,
+    const uint8_t* __restrict__ w2_ex,
+    const int* __restrict__ w2_rowptr,
+    const int* __restrict__ w2_ecol,
+    const float* __restrict__ w2_eval,
+    const uint8_t* __restrict__ w2_luts,
+    const __half* __restrict__ act_sorted,
+    const int* __restrict__ tile_e,
+    const int* __restrict__ tile_st,
+    const int* __restrict__ tile_cnt,
+    __half* __restrict__ y_sorted,
+    int H,
+    int N) {
+  const uint16_t* w_ex_masks = split_masks_ptr(w2_ex);
+  using namespace nvcuda;
+  constexpr int LD = 136;
+  __shared__ union {
+    struct {
+      __half a[64][LD];
+      __half w[64][LD];
+    } tile;
+    float ep[8][16][32];
+  } smem;
+
+  const int h_base = (int)blockIdx.x * 64;
+  const int tile_idx = (int)blockIdx.y;
+  const int cnt = __ldg(tile_cnt + tile_idx);
+  if (cnt <= 0) return;
+  const int e = __ldg(tile_e + tile_idx);
+  const int st = __ldg(tile_st + tile_idx);
+
+  const int tid = (int)threadIdx.x;
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+  const int warp_m = wid >> 1;   // 0..3 -> 16 rows each = 64 rows
+  const int warp_h = wid & 1;    // 0..1 -> 32 cols each = 64 cols
+  const int m_off = warp_m * 16;
+  const int h_off = warp_h * 32;
+
+  const P11BLut4 lut_raw = p11b_load_expert_lut4(w2_luts, e);
+  const int lut_shift = p11b_compute_lut_h16_shift(lut_raw);
+  const P11BLut4 lut_s = p11b_shift_lut4(lut_raw, lut_shift);
+  const bool direct_fp16 = p11b_lut_all_normal_or_zero_fp16(lut_s);
+  const P11BLut4 lut_use = direct_fp16 ? p11b_lut_to_direct_fp16(lut_s) : lut_s;
+  const float inv_scale = (lut_shift == 0) ? 1.0f : p11b_pow2_f32(-lut_shift);
+
+  const int am_row0 = tid >> 4;        // 0..15
+  const int am_k = (tid & 15) << 3;    // 0, 8, ..., 120
+  const int mr_pad = (cnt + 15) & ~15;
+
+  const int w_r0 = tid >> 3;           // 0..31 (2 passes -> 64 rows)
+  const int w_k = (tid & 7) << 4;      // 0, 16, ..., 112
+
+  wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc0, acc1;
+  wmma::fill_fragment(acc0, 0.0f);
+  wmma::fill_fragment(acc1, 0.0f);
+  const bool do_m = (m_off < cnt);
+
+  for (int k = 0; k < N; k += 128) {
+    const int k_rem = N - k;
+    const bool ak_ok = (am_k < k_rem);
+    #pragma unroll
+    for (int step = 0; step < 4; ++step) {
+      const int mr = am_row0 + (step << 4);
+      if (mr < mr_pad) {
+        if (mr < cnt && ak_ok) {
+          *reinterpret_cast<uint4*>(&smem.tile.a[mr][am_k]) =
+              __ldg(reinterpret_cast<const uint4*>(act_sorted + (size_t)(st + mr) * N + k + am_k));
+        } else {
+          *reinterpret_cast<uint4*>(&smem.tile.a[mr][am_k]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+      }
+    }
+
+    #pragma unroll
+    for (int wp = 0; wp < 2; ++wp) {
+      const int wr = w_r0 + (wp << 5);
+      const int wh = h_base + wr;
+      if (wh < H && (w_k < k_rem)) {
+        const int w_gr = e * H + wh;
+        const uint4 sv = p11b_ld_stream_u4(reinterpret_cast<const uint4*>(w2_sm + (size_t)w_gr * N + k + w_k));
+        const SplitRaw16 rw = split_load16_raw_ca_m(w2_ex, w_ex_masks, ((size_t)w_gr * N + k + w_k) >> 4);
+        __half2 h[8];
+        if (__builtin_expect(direct_fp16, 1)) {
+          p11b_decode4_h2_direct_fp16_raw(sv.x, rw.lo32 & 0xFFFu, rw.hi, lut_use, h[0], h[1]);
+          p11b_decode4_h2_direct_fp16_raw(sv.y, (rw.lo32 >> 12) & 0xFFFu, rw.hi >> 4, lut_use, h[2], h[3]);
+          p11b_decode4_h2_direct_fp16_raw(sv.z, (rw.lo32 >> 24) | ((rw.hi16 & 0xFu) << 8), rw.hi >> 8, lut_use, h[4], h[5]);
+          p11b_decode4_h2_direct_fp16_raw(sv.w, (rw.hi16 >> 4) & 0xFFFu, rw.hi >> 12, lut_use, h[6], h[7]);
+        } else {
+          p11b_decode4_h2_raw(sv.x, rw.lo32 & 0xFFFu, rw.hi, lut_use, h[0], h[1]);
+          p11b_decode4_h2_raw(sv.y, (rw.lo32 >> 12) & 0xFFFu, rw.hi >> 4, lut_use, h[2], h[3]);
+          p11b_decode4_h2_raw(sv.z, (rw.lo32 >> 24) | ((rw.hi16 & 0xFu) << 8), rw.hi >> 8, lut_use, h[4], h[5]);
+          p11b_decode4_h2_raw(sv.w, (rw.hi16 >> 4) & 0xFFFu, rw.hi >> 12, lut_use, h[6], h[7]);
+        }
+        *reinterpret_cast<uint4*>(&smem.tile.w[wr][w_k]) = *reinterpret_cast<uint4*>(&h[0]);
+        *reinterpret_cast<uint4*>(&smem.tile.w[wr][w_k + 8]) = *reinterpret_cast<uint4*>(&h[4]);
+      } else {
+        *reinterpret_cast<uint4*>(&smem.tile.w[wr][w_k]) = make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(&smem.tile.w[wr][w_k + 8]) = make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+
+    __syncthreads();
+
+    if (do_m) {
+      const int k_steps = (k_rem >= 128) ? 8 : (k_rem >> 4);
+      #pragma unroll
+      for (int ks = 0; ks < 8; ++ks) {
+        if (ks < k_steps) {
+          const int ko = ks << 4;
+          wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+          wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+          wmma::load_matrix_sync(fa, &smem.tile.a[m_off][ko], LD);
+          wmma::load_matrix_sync(fb, &smem.tile.w[h_off][ko], LD);
+          wmma::mma_sync(acc0, fa, fb, acc0);
+          wmma::load_matrix_sync(fb, &smem.tile.w[h_off + 16][ko], LD);
+          wmma::mma_sync(acc1, fa, fb, acc1);
+        }
+      }
+    }
+
+    __syncthreads();
+  }
+
+  if (!do_m) return;
+
+  if (inv_scale != 1.0f) {
+    #pragma unroll
+    for (int ti = 0; ti < acc0.num_elements; ++ti) {
+      acc0.x[ti] *= inv_scale;
+      acc1.x[ti] *= inv_scale;
+    }
+  }
+
+  const int h_out = h_base + h_off + lane;
+  int es = 0, ee = 0;
+  if (w2_rowptr != nullptr && h_out < H) {
+    const int gr = e * H + h_out;
+    es = __ldg(w2_rowptr + gr);
+    ee = __ldg(w2_rowptr + gr + 1);
+  }
+  const bool warp_has_esc = (__any_sync(0xFFFFFFFFu, es < ee) != 0);
+
+  wmma::store_matrix_sync(&smem.ep[wid][0][0], acc0, 32, wmma::mem_row_major);
+  wmma::store_matrix_sync(&smem.ep[wid][0][16], acc1, 32, wmma::mem_row_major);
+  __syncwarp();
+
+  if (warp_has_esc && es < ee) {
+    for (int i = es; i < ee; ++i) {
+      const int col = __ldg(w2_ecol + i);
+      const float ev = __ldg(w2_eval + i);
+      for (int lm = 0; lm < 16; ++lm) {
+        if (m_off + lm < cnt) {
+          const float av = __half2float(__ldg(act_sorted + (size_t)(st + m_off + lm) * N + col));
+          smem.ep[wid][lm][lane] = fmaf(ev, av, smem.ep[wid][lm][lane]);
+        }
+      }
+    }
+  }
+
+  if (h_out < H) {
+    #pragma unroll
+    for (int lm = 0; lm < 16; ++lm) {
+      const int m = m_off + lm;
+      if (m < cnt) {
+        y_sorted[(size_t)(st + m) * H + h_out] = __float2half(smem.ep[wid][lm][lane]);
+      }
+    }
   }
 }
 
@@ -2069,6 +2503,28 @@ void p11b_moe_prefill_wmma_h16(
       w2_sm, w2_ex, w2_rowptr, w2_ecol, w2_eval, w2_luts,
       x_sorted, act_sorted, y_sorted, tile_e, tile_st, tile_cnt,
       num_tiles, H, N, act_type, 0, stream);
+}
+
+void p11b_moe_prefill_wmma_h16_mt64(
+    const void* w13_sm, const void* w13_ex, const void* w13_rowptr, const void* w13_ecol,
+    const void* w13_eval, const void* w13_luts,
+    const void* w2_sm, const void* w2_ex, const void* w2_rowptr, const void* w2_ecol,
+    const void* w2_eval, const void* w2_luts,
+    const void* x_sorted, void* act_sorted, void* y_sorted,
+    const void* tile_e, const void* tile_st, const void* tile_cnt,
+    int num_tiles, int H, int N, int act_type, void* stream) {
+  if (num_tiles <= 0) return;
+  cudaStream_t s = (cudaStream_t)stream;
+  k_p11b_moe_w13_act_wmma_bk128_mt64<<<dim3((unsigned)((N + 31) / 32), (unsigned)num_tiles), 256, 0, s>>>(
+      (const uint8_t*)w13_sm, (const uint8_t*)w13_ex, (const int*)w13_rowptr,
+      (const int*)w13_ecol, (const float*)w13_eval, (const uint8_t*)w13_luts,
+      (const __half*)x_sorted, (const int*)tile_e, (const int*)tile_st, (const int*)tile_cnt,
+      (__half*)act_sorted, N, H, act_type);
+  k_p11b_moe_w2_wmma_bk128_mt64<<<dim3((unsigned)((H + 63) / 64), (unsigned)num_tiles), 256, 0, s>>>(
+      (const uint8_t*)w2_sm, (const uint8_t*)w2_ex, (const int*)w2_rowptr,
+      (const int*)w2_ecol, (const float*)w2_eval, (const uint8_t*)w2_luts,
+      (const __half*)act_sorted, (const int*)tile_e, (const int*)tile_st, (const int*)tile_cnt,
+      (__half*)y_sorted, H, N);
 }
 
 void p11b_moe_gather_reduce_h16(

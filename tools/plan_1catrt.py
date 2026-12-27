@@ -146,6 +146,7 @@ def _estimate_dir_vram_bytes(
             dt = str(meta.get("dtype", ""))
             offs = meta.get("data_offsets") or [0, 0]
             nbytes = max(0, int(offs[1]) - int(offs[0]))
+            # Conservative upper bound before packing (actual packed rank*.1cw bytes override this once packed).
             scale = 0.75 if (p12_enabled and dt == "BF16") else 1.0
             shape = meta.get("shape") or []
             replicated = (len(shape) <= 1) or any(
@@ -271,23 +272,46 @@ def plan(
     skip_vision_vram = text_only or vision_offload
 
     assist_path, assist_kind = detect_assistant(model_dir, assistant_arg)
-    est_bytes = _estimate_dir_vram_bytes(
-        model_dir,
-        tp,
-        p12_enabled=p12_enabled,
-        skip_vision=skip_vision_vram,
-        host_embed=host_embed,
-        is_assistant=False,
-    )
-    if assist_path:
-        est_bytes += _estimate_dir_vram_bytes(
-            Path(assist_path),
+
+    pack_parent = model_dir.parent / ".1cat-packs"
+    suffix = "p12-mod" if (p12_enabled and (has_bf16_dense or has_bf16_moe or has_bf16_ple)) else "std"
+    if assist_path and assist_kind == "dflash2":
+        suffix += "-dflash2"
+    pack_dir = pack_parent / f"{model_dir.name}-{suffix}-tp{tp}"
+
+    # Prefer exact packed rank*.1cw size over fixed-ratio estimation (P11B is variable-length:
+    # sparse b3 masks and CSR escapes vary per model, so fixed ratios risk OOM on outlier-heavy models).
+    rank_files = [pack_dir / f"rank{r}.1cw" for r in range(max(1, tp))]
+    if all(rf.is_file() for rf in rank_files):
+        est_bytes = float(max(rf.stat().st_size for rf in rank_files))
+        # Non-dflash2 sibling assistants (e.g. qonly_mtp) live outside pack_dir and load separately.
+        if assist_path and assist_kind != "dflash2":
+            est_bytes += _estimate_dir_vram_bytes(
+                Path(assist_path),
+                tp,
+                p12_enabled=p12_enabled,
+                skip_vision=True,
+                host_embed=False,
+                is_assistant=True,
+            )
+    else:
+        est_bytes = _estimate_dir_vram_bytes(
+            model_dir,
             tp,
             p12_enabled=p12_enabled,
-            skip_vision=True,
-            host_embed=False,
-            is_assistant=True,
+            skip_vision=skip_vision_vram,
+            host_embed=host_embed,
+            is_assistant=False,
         )
+        if assist_path:
+            est_bytes += _estimate_dir_vram_bytes(
+                Path(assist_path),
+                tp,
+                p12_enabled=p12_enabled,
+                skip_vision=True,
+                host_embed=False,
+                is_assistant=True,
+            )
     est_weight_gib = est_bytes / (1024 ** 3)
 
     derived = derive_runtime_params(
@@ -306,12 +330,6 @@ def plan(
         req_max_conc=max_conc,
         req_chunk=chunk,
     )
-
-    pack_parent = model_dir.parent / ".1cat-packs"
-    suffix = "p12-mod" if (p12_enabled and (has_bf16_dense or has_bf16_moe or has_bf16_ple)) else "std"
-    if assist_path and assist_kind == "dflash2":
-        suffix += "-dflash2"
-    pack_dir = pack_parent / f"{model_dir.name}-{suffix}-tp{tp}"
 
     features = [
         ("p12_dense", "on" if (p12_enabled and has_bf16_dense) else "off",

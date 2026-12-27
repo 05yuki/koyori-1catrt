@@ -195,13 +195,127 @@ __device__ __forceinline__ void p11b_decode4_h2(
   h23 = __floats2half2_rn(w2, w3);
 }
 
+__device__ __forceinline__ bool p11b_lut_all_normal_or_zero_fp16(P11BLut4 lut) {
+  const uint32_t words[4] = {lut.w0, lut.w1, lut.w2, lut.w3 & 0x00FFFFFFu};
+#pragma unroll
+  for (int wi = 0; wi < 4; ++wi) {
+    const uint32_t w = words[wi];
+#pragma unroll
+    for (int bi = 0; bi < 4; ++bi) {
+      const uint32_t e = (w >> (bi << 3)) & 0xFFu;
+      if (e != 0u && (e < 113u || e > 142u)) return false;
+    }
+  }
+  return true;
+}
+
+__device__ __forceinline__ P11BLut4 p11b_lut_to_direct_fp16(P11BLut4 lut) {
+  uint32_t words[4] = {lut.w0, lut.w1, lut.w2, lut.w3 & 0x00FFFFFFu};
+#pragma unroll
+  for (int wi = 0; wi < 4; ++wi) {
+    const uint32_t w = words[wi];
+    uint32_t out = 0u;
+#pragma unroll
+    for (int bi = 0; bi < 4; ++bi) {
+      const uint32_t e = (w >> (bi << 3)) & 0xFFu;
+      const uint32_t fe = (e == 0u) ? 0u : (e - 112u);
+      out |= (fe << (bi << 3));
+    }
+    words[wi] = out;
+  }
+  return {words[0], words[1], words[2], words[3]};
+}
+
+// Zero-F2F branchless direct-FP16 decode for LUTs whose non-zero exponents all lie in [113..142]
+// (and code 15 == 0 has mantissa == 0). Eliminates 8x F2F.F16.F32 per 16 elements in MoE WMMA prefill.
+__device__ __forceinline__ void p11b_decode4_h2_direct_fp16(
+    uint32_t sm4, uint32_t c4, P11BLut4 lut_fp16, __half2& h01, __half2& h23) {
+  const uint32_t exp4 = p11b_lut_exp4(c4, lut_fp16);
+  const uint32_t sm01 = __byte_perm(sm4, 0u, 0x4140u);
+  const uint32_t ex01 = __byte_perm(exp4, 0u, 0x4140u);
+  const uint32_t u01 = ((sm01 & 0x00800080u) << 8) | (ex01 << 10) | ((sm01 & 0x007F007Fu) << 3);
+  const uint32_t sm23 = __byte_perm(sm4, 0u, 0x4342u);
+  const uint32_t ex23 = __byte_perm(exp4, 0u, 0x4342u);
+  const uint32_t u23 = ((sm23 & 0x00800080u) << 8) | (ex23 << 10) | ((sm23 & 0x007F007Fu) << 3);
+  h01 = *reinterpret_cast<const __half2*>(&u01);
+  h23 = *reinterpret_cast<const __half2*>(&u23);
+}
+
+// Fast zero-repack LUT decode taking raw 12-bit ex3 (v12) and 4-bit b3 (h4) directly.
+__device__ __forceinline__ uint32_t p11b_lut_exp4_raw(uint32_t v12, uint32_t h4, P11BLut4 lut) {
+  const uint32_t x = (v12 & 0x03Fu) | ((v12 & 0xFC0u) << 2);
+  const uint32_t sel = (x & 0x0707u) | ((x & 0x3838u) << 1);
+  const uint32_t e_lo = __byte_perm(lut.w0, lut.w1, sel);
+  const uint32_t e_hi = __byte_perm(lut.w2, lut.w3, sel);
+  const uint32_t m = (((h4 & 0xFu) * 0x00204081u) & 0x01010101u) * 0xFFu;
+  return (e_lo & ~m) | (e_hi & m);
+}
+
+__device__ __forceinline__ void p11b_decode4_h2_direct_fp16_nob3(
+    uint32_t sm4, uint32_t v12, P11BLut4 lut_fp16, __half2& h01, __half2& h23) {
+  const uint32_t x = (v12 & 0x03Fu) | ((v12 & 0xFC0u) << 2);
+  const uint32_t sel = (x & 0x0707u) | ((x & 0x3838u) << 1);
+  const uint32_t exp4 = __byte_perm(lut_fp16.w0, lut_fp16.w1, sel);
+  const uint32_t sm01 = __byte_perm(sm4, 0u, 0x4140u);
+  const uint32_t ex01 = __byte_perm(exp4, 0u, 0x4140u);
+  const uint32_t u01 = ((sm01 & 0x00800080u) << 8) | (ex01 << 10) | ((sm01 & 0x007F007Fu) << 3);
+  const uint32_t sm23 = __byte_perm(sm4, 0u, 0x4342u);
+  const uint32_t ex23 = __byte_perm(exp4, 0u, 0x4342u);
+  const uint32_t u23 = ((sm23 & 0x00800080u) << 8) | (ex23 << 10) | ((sm23 & 0x007F007Fu) << 3);
+  h01 = *reinterpret_cast<const __half2*>(&u01);
+  h23 = *reinterpret_cast<const __half2*>(&u23);
+}
+
+__device__ __forceinline__ void p11b_decode4_bf16x2_raw(
+    uint32_t sm4, uint32_t v12, uint32_t h4, P11BLut4 lut, uint32_t& bf01, uint32_t& bf23) {
+  const uint32_t exp4 = p11b_lut_exp4_raw(v12, h4, lut);
+  const uint32_t sm01 = __byte_perm(sm4, 0u, 0x4140u);
+  const uint32_t ex01 = __byte_perm(exp4, 0u, 0x4140u);
+  bf01 = ((sm01 & 0x00800080u) << 8) | (ex01 << 7) | (sm01 & 0x007F007Fu);
+  const uint32_t sm23 = __byte_perm(sm4, 0u, 0x4342u);
+  const uint32_t ex23 = __byte_perm(exp4, 0u, 0x4342u);
+  bf23 = ((sm23 & 0x00800080u) << 8) | (ex23 << 7) | (sm23 & 0x007F007Fu);
+}
+
+__device__ __forceinline__ void p11b_decode4_f32_raw(
+    uint32_t sm4, uint32_t v12, uint32_t h4, P11BLut4 lut,
+    float& w0, float& w1, float& w2, float& w3) {
+  uint32_t bf01, bf23;
+  p11b_decode4_bf16x2_raw(sm4, v12, h4, lut, bf01, bf23);
+  w0 = __uint_as_float(bf01 << 16);
+  w1 = __uint_as_float(bf01 & 0xFFFF0000u);
+  w2 = __uint_as_float(bf23 << 16);
+  w3 = __uint_as_float(bf23 & 0xFFFF0000u);
+}
+
+__device__ __forceinline__ void p11b_decode4_h2_raw(
+    uint32_t sm4, uint32_t v12, uint32_t h4, P11BLut4 lut, __half2& h01, __half2& h23) {
+  float w0, w1, w2, w3;
+  p11b_decode4_f32_raw(sm4, v12, h4, lut, w0, w1, w2, w3);
+  h01 = __floats2half2_rn(w0, w1);
+  h23 = __floats2half2_rn(w2, w3);
+}
+
+__device__ __forceinline__ void p11b_decode4_h2_direct_fp16_raw(
+    uint32_t sm4, uint32_t v12, uint32_t h4, P11BLut4 lut_fp16, __half2& h01, __half2& h23) {
+  const uint32_t exp4 = p11b_lut_exp4_raw(v12, h4, lut_fp16);
+  const uint32_t sm01 = __byte_perm(sm4, 0u, 0x4140u);
+  const uint32_t ex01 = __byte_perm(exp4, 0u, 0x4140u);
+  const uint32_t u01 = ((sm01 & 0x00800080u) << 8) | (ex01 << 10) | ((sm01 & 0x007F007Fu) << 3);
+  const uint32_t sm23 = __byte_perm(sm4, 0u, 0x4342u);
+  const uint32_t ex23 = __byte_perm(exp4, 0u, 0x4342u);
+  const uint32_t u23 = ((sm23 & 0x00800080u) << 8) | (ex23 << 10) | ((sm23 & 0x007F007Fu) << 3);
+  h01 = *reinterpret_cast<const __half2*>(&u01);
+  h23 = *reinterpret_cast<const __half2*>(&u23);
+}
+
 // Compute optimal signed power-of-2 shift S in [-126, 126] mapping [e_min, e_max]
-// (with e_max - e_min <= 32) bit-exactly into FP16 exact-for-BF16 range [110, 142].
-// Note: FP16 subnormals with exponent 110..112 still hold 7..9 mantissa bits (>= BF16's 7 bits),
-// so EVERY BF16 value in [110, 142] converts to FP16 with zero rounding error!
+// into normal FP16 [113, 142] when width <= 29 (unlocking zero-F2F direct FP16 decode),
+// or into FP16 exact-for-BF16 range [110, 142] when width <= 32.
 __device__ __host__ __forceinline__ int p11b_opt_shift_for_range(int e_min, int e_max) {
-  if (e_min >= 110 && e_max <= 142) return 0;
-  int s_lo = 110 - e_min;
+  if (e_min >= 113 && e_max <= 142) return 0;
+  const int lo_target = (e_max - e_min <= 29) ? 113 : 110;
+  int s_lo = lo_target - e_min;
   if (s_lo < -126) s_lo = -126;
   int s_hi = 142 - e_max;
   if (s_hi > 126) s_hi = 126;
@@ -226,7 +340,7 @@ __device__ __forceinline__ int p11b_compute_lut_h16_shift(P11BLut4 lut) {
       }
     }
   }
-  if (e_min == 255 || (e_min >= 110 && e_max <= 142)) return 0;
+  if (e_min == 255 || (e_min >= 113 && e_max <= 142)) return 0;
   return p11b_opt_shift_for_range(e_min, e_max);
 }
 

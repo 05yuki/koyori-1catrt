@@ -87,7 +87,11 @@ impl LinearWeight {
         } = *self else {
             return Ok(false);
         };
-        if !(2..=8).contains(&m) || (k & 127) != 0 || (inter_local & 7) != 0 || n != 2 * inter_local {
+        if !(1..=8).contains(&m)
+            || (k & 15) != 0
+            || (inter_local & 7) != 0
+            || n != 2 * inter_local
+        {
             return Ok(false);
         }
         ops_linear::gemm_p12_swiglu(
@@ -137,7 +141,11 @@ impl LinearWeight {
         } = *self else {
             return Ok(false);
         };
-        if !(6..=8).contains(&m) || (k & 127) != 0 || (inter_local & 7) != 0 || n != 2 * inter_local {
+        if !(1..=8).contains(&m)
+            || (k & 15) != 0
+            || (inter_local & 7) != 0
+            || n != 2 * inter_local
+        {
             return Ok(false);
         }
         ops_linear::gemm_p12_geglu(
@@ -417,6 +425,60 @@ impl LinearWeight {
             },
             a_row_stride,
             beta,
+            stream,
+        )?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_p12_fp16_tail(
+        &self,
+        sess: &Session,
+        input: *const c_void,
+        output: *mut c_void,
+        tail_weight: *const c_void,
+        tail_output: *mut c_void,
+        tail_n: i32,
+        m: i32,
+        stream: OnecatStream,
+    ) -> Result<bool> {
+        let Self::P12 {
+            sm, ex, p11b_ex3, p11b_meta, p11b_b3, exp_lut, rowptr, ecol, eval, num_escapes, n, k,
+        } = *self else {
+            return Ok(false);
+        };
+        if !(1..=8).contains(&m) || (k & 15) != 0 || tail_n <= 0 || p11b_ex3.as_ptr().is_null() {
+            return Ok(false);
+        }
+        ops_linear::gemm_p12_fp16_tail(
+            sess,
+            &OnecatGemmP12Desc {
+                input,
+                sm: sm.as_ptr(),
+                ex: ex.as_ptr(),
+                exp_lut: exp_lut.as_ptr(),
+                rowptr: rowptr.as_ptr(),
+                ecol: ecol.as_ptr(),
+                eval: eval.as_ptr(),
+                bias: std::ptr::null(),
+                output,
+                workspace: std::ptr::null_mut(),
+                workspace_bytes: 0,
+                m,
+                n,
+                k,
+                num_escapes,
+                dp_slot0: [std::ptr::null_mut(); 3],
+                dp_slot1: [std::ptr::null_mut(); 3],
+                dp_push_gen: std::ptr::null(),
+                dp_world_size: 0,
+                p11b_ex3: p11b_ex3.as_ptr(),
+                p11b_meta: p11b_meta.as_ptr(),
+                p11b_b3: p11b_b3.as_ptr(),
+            },
+            tail_weight,
+            tail_output,
+            tail_n,
             stream,
         )?;
         Ok(true)

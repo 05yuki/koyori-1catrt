@@ -119,6 +119,14 @@ crate::onecat_ffi_dispatch! {
         beta: f32,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_gemm_p12_fp16_tail(
+        sess: OnecatSession,
+        desc: *const OnecatGemmP12Desc,
+        tail_weight: *const ::std::os::raw::c_void,
+        tail_output: *mut ::std::os::raw::c_void,
+        tail_n: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
 }
 
 #[repr(C)]

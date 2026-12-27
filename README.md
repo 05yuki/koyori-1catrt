@@ -1,8 +1,8 @@
 # Koyori-1CatRT
 
-Dedicated lossless 12-bit BF16 (`p12`) MOD for [1CatRT](https://github.com/1CatAI/1CatRT), built on [Koyori](https://github.com/05yuki/koyori) (`FORMAT.md`).
+Dedicated lossless sub-12-bit BF16 (`p11b`) MOD for [1CatRT](https://github.com/1CatAI/1CatRT), built on [Koyori](https://github.com/05yuki/koyori) (`FORMAT.md`).
 
-Models stay unmodified BF16 Hugging Face checkpoints on disk; Koyori packs eligible dense/MoE/PLE weights into bit-exact 12-bit `p12` on the fly (`-0.0 -> +0.0` normalization, ~25% smaller VRAM footprint, zero calibration) and serves them with native SM70 Volta HMMA884 + MoE kernels, default BF16 block-exponent 12-bit KV cache (`KVD=p12`, `S1 + E4(rel) + M7`, synced to DFlash2), 1M host-mapped CPU KV overflow with HBM-prefix RadixCache eviction, Gemma 4 SWA Ring KV, and unconditional 0-VRAM on-demand `vision.1cw` offload (`KOYORI_VISION_OFFLOAD=1`, `TEXT_ONLY=0` by default). Note: `serve.sh` defaults to `KVD=p12` KV cache and FP16 SM70 compute (set `KVD=int8` to opt into 8-bit KV for larger HBM pools).
+Models stay unmodified BF16 Hugging Face checkpoints on disk; Koyori packs eligible dense/MoE/PLE weights into bit-exact sub-12-bit `p11b` on the fly (`-0.0 -> +0.0` normalization, ~28–31% smaller VRAM footprint, zero calibration) and serves them with native SM70 Volta HMMA884 + pipelined MoE WMMA kernels, default BF16 block-exponent 12-bit KV cache (`KVD=p12`, `S1 + E4(rel) + M7`, synced to DFlash2), 1M host-mapped CPU KV overflow with HBM-prefix RadixCache eviction, Gemma 4 SWA Ring KV, and unconditional 0-VRAM on-demand `vision.1cw` offload (`KOYORI_VISION_OFFLOAD=1`, `TEXT_ONLY=0` by default). Note: `serve.sh` defaults to `KVD=p12` KV cache and FP16 SM70 compute (set `KVD=int8` to opt into 8-bit KV for larger HBM pools).
 
 [Koyori Core](https://github.com/05yuki/koyori) · [Format Spec](https://github.com/05yuki/koyori/blob/main/FORMAT.md) · [Structure](#structure) · [Quick start](#quick-start) · [Results](#results--four-tesla-v100-sxm2-gpus-16-gb-each)
 
@@ -43,20 +43,20 @@ MODEL=/path/to/hf-bf16-checkpoint ./serve.sh
 
 ## Results — Four Tesla V100-SXM2 GPUs (16 GB each)
 
-Throughput is in tokens/s (measured at 200W GPU power limit with `temperature=0.0`, `KVD=p12` default BF16 block-exponent 12-bit KV cache, default 0-VRAM `vision.1cw` offload, 512 generated tokens per tier, 3-trial deterministic median for sub-30s tiers, and each model's speculative decoding head). Decode rates are short-prompt throughput after the first token. All seven models pack eligible BF16 weights bit-exactly into `p12` (`-0.0 -> +0.0`) with zero manual launch overrides.
+Throughput is in tokens/s (measured at 200W GPU power limit with `temperature=0.0`, `KVD=p12` default BF16 block-exponent 12-bit KV cache, default 0-VRAM `vision.1cw` offload, 512 generated tokens per tier, and each model's speculative decoding head). Decode rates are short-prompt throughput after the first token. All seven models pack eligible BF16 weights bit-exactly into `p11b` (`-0.0 -> +0.0`) with exact packed-size planning and zero manual launch overrides.
 
 | Model | Packed (GiB/GPU) | KV pool | Speculative | Decode | Prefill | Long decode |
 |---|---:|---:|---|---:|---|---|
-| [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | 13.82 | 86.2K | MTP3 | 136.9 | 8,519 (4K) / 8,555 (16K) / 8,459 (64K) | 136.9 (16K) / 158.1 (64K) |
-| [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (1M CPU KV) | 13.82 | 1,048.6K | MTP3 | 135.3 | 8,570 (16K) / 8,484 (64K) / 8,262 (128K) | 136.7 (16K) / 156.0 (64K) / 143.4 (128K) |
-| [Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) | 10.88 | 356.9K | DFlash2-7 | 99.4 | 3,454 (4K) / 3,646 (16K) / 2,934 (64K) | 127.9 (16K) / 104.4 (64K) |
-| [Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (1M CPU KV) | 10.88 | 1,048.6K | DFlash2-7 | 97.8 | 3,654 (16K) / 2,928 (64K) / 2,311 (128K) | 143.9 (16K) / 103.7 (64K) / 122.9 (128K) |
-| [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | 13.44 | 68.8K | MTP4 | 203.0 | 8,515 (4K) / 7,952 (16K) | 214.3 (16K) |
-| [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (1M CPU KV) | 13.44 | 1,048.6K | MTP4 | 242.3 | 7,726 (16K) / 7,563 (64K) / 914 (128K) | 186.0 (16K) / 158.5 (64K) / 124.4 (128K) |
-| [Qwen3.8-27B](https://huggingface.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated) | 10.67 | 249.4K | MTP4 | 143.2 | 3,853 (4K) / 3,502 (16K) / 2,180 (64K) | 140.7 (16K) / 115.7 (64K) |
-| [Qwen3.5-35B-A3B](https://huggingface.co/Qwen/Qwen3.5-35B-A3B) | 12.93 | 262.2K | MTP | 295.4 | 10,533 (4K) / 9,744 (16K) / 6,350 (64K) | 291.6 (16K) / 270.2 (64K) |
-| [Gemma 4 31B-it](https://huggingface.co/google/gemma-4-31B-it) | 11.00 | 102.1K | Q-only MTP4 | 93.8 | 3,012 (4K) / 2,906 (16K) / 2,376 (64K) | 68.1 (16K) / 38.2 (64K) |
-| [Gemma 4 26B-A4B-it](https://huggingface.co/google/gemma-4-26B-A4B-it) | 9.68 | 480.0K | Q-only MTP4 | 219.5 | 11,535 (4K) / 11,384 (16K) / 9,252 (64K) | 174.0 (16K) / 115.2 (64K) |
+| [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | 13.63 | 206.3K | MTP3 | 194.4 | 8,399 (4K) / 8,452 (16K) / 8,336 (64K) | 195.8 (16K) / 201.0 (64K) |
+| [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (1M CPU KV) | 13.63 | 1,048.6K | MTP3 | 194.2 | 8,448 (16K) / 8,379 (64K) / 8,227 (128K) | 191.7 (16K) / 200.2 (64K) / 185.6 (128K) |
+| [Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) | 10.49 | 391.2K | DFlash2-7 | 94.0 | 3,644 (4K) / 3,629 (16K) / 2,875 (64K) | 139.2 (16K) / 93.4 (64K) |
+| [Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (1M CPU KV) | 10.49 | 1,048.6K | DFlash2-7 | 91.8 | 3,612 (16K) / 2,872 (64K) / 2,272 (128K) | 131.2 (16K) / 110.1 (64K) / 88.7 (128K) |
+| [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | 12.81 | 172.3K | MTP4 | 235.9 | 9,162 (4K) / 8,354 (16K) | 226.4 (16K) |
+| [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (1M CPU KV) | 12.81 | 1,048.6K | MTP4 | 217.0 | 8,180 (16K) / 8,015 (64K) / 7,904 (128K) | 180.0 (16K) / 170.4 (64K) / 145.5 (128K) |
+| [Qwen3.8-27B](https://huggingface.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated) | 8.94 | 325.4K | MTP4 | 135.6 | 3,679 (4K) / 3,394 (16K) / 2,144 (64K) | 124.7 (16K) / 114.7 (64K) |
+| [Qwen3.5-35B-A3B](https://huggingface.co/Qwen/Qwen3.5-35B-A3B) | 12.17 | 379.9K | MTP | 194.5 | 11,041 (4K) / 9,962 (16K) / 6,390 (64K) | 299.6 (16K) / 299.0 (64K) |
+| [Gemma 4 31B-it](https://huggingface.co/google/gemma-4-31B-it) | 10.68 | 119.9K | Q-only MTP4 | 97.7 | 2,967 (4K) / 2,861 (16K) / 2,346 (64K) | 67.8 (16K) / 35.1 (64K) |
+| [Gemma 4 26B-A4B-it](https://huggingface.co/google/gemma-4-26B-A4B-it) | 8.58 | 544.9K | Q-only MTP4 | 198.2 | 11,571 (4K) / 11,408 (16K) / 9,569 (64K) | 240.4 (16K) / 118.4 (64K) |
 
 ### Checkpoints (Hugging Face)
 

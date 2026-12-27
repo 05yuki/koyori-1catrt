@@ -124,5 +124,12 @@ if [[ "$_NEED_PACK" -eq 1 ]]; then
   fi
   "${_PACK_CMD[@]}"
   printf '%s\n' "$_FP_NOW" > "$_FP_FILE"
+  # Re-derive runtime params using exact packed rank*.1cw byte size now that packing completed.
+  python3 "$ROOT/tools/plan_1catrt.py" "${_P_ARGS[@]}"
+  _JSON="$(python3 "$ROOT/tools/plan_1catrt.py" "${_P_ARGS[@]}" --json)"
+  read -r _ _ _CHUNK_POST _UTIL_POST _CONC_POST _ _ < <(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["tp"], d["pack_dir"], d["prefill_chunk"], d["gpu_memory_util"], d["max_concurrency"], d["assistant_path"] or "-", d["assistant_kind"])' "$_JSON")
+  _CHUNK="${CHUNK:-$_CHUNK_POST}"
+  _UTIL="${UTIL:-$_UTIL_POST}"
+  _CONC="${SEQS_OVERRIDE:-$_CONC_POST}"
 fi
 exec "$ONECAT_BIN" serve --model "$_PACK_DIR" --tp "$TP" --kv-codec "$KVD" --max-concurrency "$_CONC" --prefill-chunk "$_CHUNK" --gpu-memory-util "$_UTIL" --host "$HOST" --port "$PORT" ${EXTRA:-}

@@ -186,3 +186,103 @@ __device__ __forceinline__ void split_load16_pair_m(
   cg = split_finish16_u32(mid_g, side_g, tg, hi_g);
   cu = split_finish16_u32(mid_u, side_u, tu, hi_u);
 }
+
+// Fast zero-repack split-plane loader: keeps 12-bit ex3 and 4-bit b3 separate
+// so LUT decode avoids packing h4 into 16-bit nibbles and unpacking it back.
+struct SplitRaw16 {
+  uint32_t lo32;
+  uint32_t hi16;
+  uint32_t hi;
+};
+
+__device__ __forceinline__ uint32_t split_u12_to_sel(uint32_t v12) {
+  const uint32_t x = (v12 & 0x03Fu) | ((v12 & 0xFC0u) << 2);
+  return (x & 0x0707u) | ((x & 0x3838u) << 1);
+}
+
+__device__ __forceinline__ uint32_t split_b3_to_mask(uint32_t h4) {
+  return (((h4 & 0xFu) * 0x00204081u) & 0x01010101u) * 0xFFu;
+}
+
+__device__ __forceinline__ SplitRaw16 split_load16_raw_m(
+    const uint8_t* __restrict__ data,
+    const uint16_t* __restrict__ masks,
+    size_t q) {
+  const size_t pair = q >> 6;
+  const uint32_t t = static_cast<uint32_t>((q >> 5) & 1u);
+  const uint32_t lane = static_cast<uint32_t>(q & 31u);
+  const uint32_t* p = reinterpret_cast<const uint32_t*>(data + 8) + pair * 100u;
+  const uint32_t mid = __ldcs(p + 32u + lane);
+  const uint32_t side = __ldcs(p + (t ? 64u : 0u) + lane);
+  const uint2 meta = __ldg(reinterpret_cast<const uint2*>(p + 96u + (t << 1)));
+  const uint32_t bit = 1u << lane;
+  uint32_t hi = 0u;
+  if ((meta.x & bit) != 0u) {
+    hi = static_cast<uint32_t>(__ldg(masks + meta.y + static_cast<uint32_t>(__popc(meta.x & (bit - 1u)))));
+  }
+  SplitRaw16 r;
+  r.lo32 = t ? ((mid >> 16) | (side << 16)) : side;
+  r.hi16 = t ? (side >> 16) : (mid & 0xFFFFu);
+  r.hi = hi;
+  return r;
+}
+
+// L2-cached variant for prefill WMMA where multiple CTAs/N-tiles reuse ex3 cache lines.
+__device__ __forceinline__ SplitRaw16 split_load16_raw_ca_m(
+    const uint8_t* __restrict__ data,
+    const uint16_t* __restrict__ masks,
+    size_t q) {
+  const size_t pair = q >> 6;
+  const uint32_t t = static_cast<uint32_t>((q >> 5) & 1u);
+  const uint32_t lane = static_cast<uint32_t>(q & 31u);
+  const uint32_t* p = reinterpret_cast<const uint32_t*>(data + 8) + pair * 100u;
+  const uint32_t mid = __ldg(p + 32u + lane);
+  const uint32_t side = __ldg(p + (t ? 64u : 0u) + lane);
+  const uint2 meta = __ldg(reinterpret_cast<const uint2*>(p + 96u + (t << 1)));
+  const uint32_t bit = 1u << lane;
+  uint32_t hi = 0u;
+  if ((meta.x & bit) != 0u) {
+    hi = static_cast<uint32_t>(__ldg(masks + meta.y + static_cast<uint32_t>(__popc(meta.x & (bit - 1u)))));
+  }
+  SplitRaw16 r;
+  r.lo32 = t ? ((mid >> 16) | (side << 16)) : side;
+  r.hi16 = t ? (side >> 16) : (mid & 0xFFFFu);
+  r.hi = hi;
+  return r;
+}
+
+__device__ __forceinline__ void split_load16_raw_pair_m(
+    const uint8_t* __restrict__ data,
+    const uint16_t* __restrict__ masks,
+    size_t qg,
+    size_t qu,
+    SplitRaw16& rg,
+    SplitRaw16& ru) {
+  const size_t pg = qg >> 6, pu = qu >> 6;
+  const uint32_t tg = static_cast<uint32_t>((qg >> 5) & 1u), tu = static_cast<uint32_t>((qu >> 5) & 1u);
+  const uint32_t lg = static_cast<uint32_t>(qg & 31u), lu = static_cast<uint32_t>(qu & 31u);
+  const uint32_t* p0 = reinterpret_cast<const uint32_t*>(data + 8) + pg * 100u;
+  const uint32_t* p1 = reinterpret_cast<const uint32_t*>(data + 8) + pu * 100u;
+
+  const uint2 mg = __ldg(reinterpret_cast<const uint2*>(p0 + 96u + (tg << 1)));
+  const uint2 mu = __ldg(reinterpret_cast<const uint2*>(p1 + 96u + (tu << 1)));
+  const uint32_t mid_g = __ldcs(p0 + 32u + lg);
+  const uint32_t side_g = __ldcs(p0 + (tg ? 64u : 0u) + lg);
+  const uint32_t mid_u = __ldcs(p1 + 32u + lu);
+  const uint32_t side_u = __ldcs(p1 + (tu ? 64u : 0u) + lu);
+
+  const uint32_t bit_g = 1u << lg, bit_u = 1u << lu;
+  uint32_t hi_g = 0u, hi_u = 0u;
+  if ((mg.x & bit_g) != 0u) {
+    hi_g = static_cast<uint32_t>(__ldg(masks + mg.y + static_cast<uint32_t>(__popc(mg.x & (bit_g - 1u)))));
+  }
+  if ((mu.x & bit_u) != 0u) {
+    hi_u = static_cast<uint32_t>(__ldg(masks + mu.y + static_cast<uint32_t>(__popc(mu.x & (bit_u - 1u)))));
+  }
+  rg.lo32 = tg ? ((mid_g >> 16) | (side_g << 16)) : side_g;
+  rg.hi16 = tg ? (side_g >> 16) : (mid_g & 0xFFFFu);
+  rg.hi = hi_g;
+  ru.lo32 = tu ? ((mid_u >> 16) | (side_u << 16)) : side_u;
+  ru.hi16 = tu ? (side_u >> 16) : (mid_u & 0xFFFFu);
+  ru.hi = hi_u;
+}

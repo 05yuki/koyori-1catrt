@@ -28,11 +28,12 @@ static inline size_t align256(size_t n) {
   return (n + 255u) & ~size_t(255u);
 }
 
-// Single-block GPU grouping + 128-token WMMA tile list builder for E <= 1024.
+// Single-block GPU grouping + WMMA tile list builder (tile_m = 64 or 128) for E <= 1024.
 __global__ void k_bridge_moe_group_and_tiles(
     const int32_t* __restrict__ topk_ids,
     int n_pairs,
     int E,
+    int tile_m,
     int max_tiles_bound,
     int32_t* __restrict__ order,
     int32_t* __restrict__ inv_order,
@@ -66,7 +67,7 @@ __global__ void k_bridge_moe_group_and_tiles(
         int st = acc;
         int rem = c;
         while (rem > 0) {
-          int ch = (rem > 128) ? 128 : rem;
+          int ch = (rem > tile_m) ? tile_m : rem;
           tile_e[nt] = e;
           tile_st[nt] = st;
           tile_cnt[nt] = ch;
@@ -223,23 +224,34 @@ extern "C" OnecatStatus onecat_moe_p12_forward(
           off = align256(off + (size_t)n_pairs * (size_t)H * sizeof(__half));
           __half* act_sorted = reinterpret_cast<__half*>(ws_base + off);
 
-          const int tile_ub = E + (n_pairs / 128);
+          const bool use_mt64 = (n_pairs <= E * 64);
+          const int tile_m = use_mt64 ? 64 : 128;
+          const int tile_ub = E + (n_pairs / tile_m);
           const int max_tiles_bound = (n_pairs < tile_ub) ? n_pairs : tile_ub;
           k_bridge_moe_group_and_tiles<<<1, 256, 0, cu_stream>>>(
               desc->expert_ids + (size_t)m0 * top_k,
-              n_pairs, E, max_tiles_bound, order, inv_order, tile_e, tile_st, tile_cnt, d_num_tiles);
+              n_pairs, E, tile_m, max_tiles_bound, order, inv_order, tile_e, tile_st, tile_cnt, d_num_tiles);
 
           int vec_elems = ((H & 7) == 0) ? (H >> 3) : (H >> 1);
           k_bridge_gather_x_h16<<<dim3((unsigned)((vec_elems + 255) / 256), (unsigned)n_pairs), 256, 0, cu_stream>>>(
               reinterpret_cast<const __half*>(x_base + (size_t)m0 * (size_t)H * 2u),
               order, x_sorted, n_pairs, H, top_k);
 
-          p11b_moe_prefill_wmma_h16(
-              desc->w13_sm, desc->w13_ex, desc->w13_rowptr, desc->w13_ecol, desc->w13_eval, desc->w13_luts,
-              desc->w2_sm, desc->w2_ex, desc->w2_rowptr, desc->w2_ecol, desc->w2_eval, desc->w2_luts,
-              x_sorted, act_sorted, y_sorted,
-              tile_e, tile_st, tile_cnt,
-              max_tiles_bound, H, N, act_type, (void*)cu_stream);
+          if (use_mt64) {
+            p11b_moe_prefill_wmma_h16_mt64(
+                desc->w13_sm, desc->w13_ex, desc->w13_rowptr, desc->w13_ecol, desc->w13_eval, desc->w13_luts,
+                desc->w2_sm, desc->w2_ex, desc->w2_rowptr, desc->w2_ecol, desc->w2_eval, desc->w2_luts,
+                x_sorted, act_sorted, y_sorted,
+                tile_e, tile_st, tile_cnt,
+                max_tiles_bound, H, N, act_type, (void*)cu_stream);
+          } else {
+            p11b_moe_prefill_wmma_h16(
+                desc->w13_sm, desc->w13_ex, desc->w13_rowptr, desc->w13_ecol, desc->w13_eval, desc->w13_luts,
+                desc->w2_sm, desc->w2_ex, desc->w2_rowptr, desc->w2_ecol, desc->w2_eval, desc->w2_luts,
+                x_sorted, act_sorted, y_sorted,
+                tile_e, tile_st, tile_cnt,
+                max_tiles_bound, H, N, act_type, (void*)cu_stream);
+          }
           p11b_moe_gather_reduce_h16(
               y_sorted, order, inv_order, w_ptr,
               y_base + (size_t)m0 * (size_t)H * 2u,
