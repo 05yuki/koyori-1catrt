@@ -4,7 +4,9 @@ Capture only steady decode, using --cuda-graph-trace=node for graph replays.
 Intervals are unioned across streams. Busy kernels may still stall on memory.
 """
 import argparse
-from collections import Counter
+from bisect import bisect_left
+from collections import Counter, defaultdict
+from statistics import median
 from itertools import groupby
 from pathlib import Path
 import sqlite3
@@ -50,6 +52,36 @@ def measure(rows, start, end):
     return totals, counts, longest
 
 
+def replay_stats(db, device, rows, start, end):
+    """Group complete kernel spans by captured graph, excluding partial replays.
+
+    Use the minimum kernel node ID and count as the replay signature.
+    Account for activity on *all* streams, including unrelated copies.
+    """
+    launches = db.execute("""
+        SELECT min(graphNodeId), count(*), min(start), max(end)
+        FROM CUPTI_ACTIVITY_KIND_KERNEL
+        WHERE deviceId=? AND graphNodeId != 0
+        GROUP BY globalPid, contextId, correlationId
+        HAVING min(start) >= ? AND max(end) <= ?
+        ORDER BY min(start)
+    """, (device, start, end))
+    # Prefix maxima preserve operations which began before the graph.
+    ends = []
+    for _, _, right, _ in rows:
+        ends.append(max(ends[-1], right) if ends else right)
+    starts = [r[1] for r in rows]
+    groups = defaultdict(list)
+    for node, count, lo, hi in launches:
+        first = bisect_left(ends, lo)
+        last = bisect_left(starts, hi)
+        gaps = measure(rows[first:last], lo, hi)[0]
+        groups[node, count].append((hi - lo, sum(gaps.values())))
+    for (node, count), samples in sorted(groups.items()):
+        spans, gaps = zip(*samples)
+        yield node, count, len(samples), median(spans), median(gaps)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace", type=Path)
@@ -57,6 +89,8 @@ def main():
     parser.add_argument("--end-ns", type=int)
     parser.add_argument("--graph-window", action="store_true",
                         help="Bound each device by its first and last graph activity")
+    parser.add_argument("--replays", action="store_true",
+                        help="Show median kernel span and gaps per graph signature (node traces only)")
     parser.add_argument("--top", type=int, default=10)
     args = parser.parse_args()
     db = sqlite3.connect(args.trace.resolve().as_uri() + "?mode=ro", uri=True)
@@ -70,6 +104,10 @@ def main():
             window[gpu] = (lo, hi)
         if not window:
             parser.error("No CUDA graph activity")
+    if args.replays and not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='CUPTI_ACTIVITY_KIND_KERNEL'"
+    ).fetchone():
+        parser.error("--replays requires CUDA kernel node tracing")
     spans = []
     for device, group in groupby(intervals(db), key=lambda r: r[0]):
         rows = list(group)
@@ -87,6 +125,14 @@ def main():
         print(f"GPU {device} span_ms={(end-start)/1e6:.3f} gap_ms={idle/1e6:.3f} gap_pct={100*idle/(end-start):.3f}")
         for pair, ns in totals.most_common(args.top):
             print(f"{ns/1e6:.3f} ms  n={counts[pair]} max_us={longest[pair]/1e3:.3f}  {pair[0]} -> {pair[1]}")
+
+        if args.replays:
+            groups = list(replay_stats(db, device, rows, start, end))
+            if not groups:
+                print("  No complete node replays in window")
+            for node, count, n, duration, gap in groups:
+                print(f"  node={node} kernels={count} replays={n} "
+                      f"median_span_us={duration/1e3:.3f} median_gap_us={gap/1e3:.3f}")
 
     if len(spans) > 1:
         lo = max(start for start, _, _ in spans)
