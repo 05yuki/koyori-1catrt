@@ -27,7 +27,6 @@ impl LinearWeight {
         } = *self else {
             return Ok(false);
         };
-        if !p11b_ex3.is_null() { return Ok(false); }
         let k_ok = if m == 1 { (k & 15) == 0 } else { (k & 127) == 0 };
         let d3_pad = (d3 + 7) & !7;
         if !(1..=16).contains(&m)
@@ -267,7 +266,6 @@ impl LinearWeight {
         } = *self else {
             return Ok(false);
         };
-        if !p11b_ex3.is_null() { return Ok(false); }
         if !(1..=16).contains(&m) || (k & 15) != 0 {
             return Ok(false);
         }
@@ -322,7 +320,6 @@ impl LinearWeight {
         } = *self else {
             return Ok(false);
         };
-        if !p11b_ex3.is_null() { return Ok(false); }
         if m <= 0
             || (k & 15) != 0
             || d0 <= 0
@@ -389,7 +386,6 @@ impl LinearWeight {
         } = *self else {
             return Ok(false);
         };
-        if !p11b_ex3.is_null() { return Ok(false); }
         if m <= 0 || (k & 15) != 0 || (a_row_stride > 0 && a_row_stride < k) {
             return Ok(false);
         }

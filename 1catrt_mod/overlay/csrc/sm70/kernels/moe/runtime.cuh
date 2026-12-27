@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// Shared P12 kernel primitives:
+// Shared P11B kernel primitives:
 //   - Streaming 1-use weight loads (L2::evict_first + L1::no_allocate + L2::256B on sm_90+)
 //   - Coherent L1-cached loads (ld.global.ca on sm_90+ for post-PDL buffers; __ldg on < sm_90)
 //   - Programmatic Dependent Launch (PDL / griddepcontrol) on sm_90+ with zero-overhead
 //     automatic no-op fallback on sm_70..sm_89 and non-sm_90 binaries.
-//   - Branchless 4-wide __byte_perm (PRMT) P12 LUT decode into BF16x2, FP32x4, and FP16x2.
+//   - Branchless 4-wide __byte_perm (PRMT) P11B LUT decode into BF16x2, FP32x4, and FP16x2.
 #pragma once
 
 #include <cstddef>
@@ -13,7 +13,7 @@
 #include <stdint.h>
 
 // ---- Streaming 1-use weight loads (weights never evict hot activations/KV from L2 on sm_90+) ----
-__device__ __forceinline__ uint4 p12_ld_stream_u4(const uint4* ptr) {
+__device__ __forceinline__ uint4 p11b_ld_stream_u4(const uint4* ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   uint4 r;
   asm(
@@ -30,7 +30,7 @@ __device__ __forceinline__ uint4 p12_ld_stream_u4(const uint4* ptr) {
 #endif
 }
 
-__device__ __forceinline__ uint2 p12_ld_stream_u2(const uint2* ptr) {
+__device__ __forceinline__ uint2 p11b_ld_stream_u2(const uint2* ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   uint2 r;
   asm(
@@ -47,7 +47,7 @@ __device__ __forceinline__ uint2 p12_ld_stream_u2(const uint2* ptr) {
 #endif
 }
 
-__device__ __forceinline__ uint32_t p12_ld_stream_u32(const uint32_t* ptr) {
+__device__ __forceinline__ uint32_t p11b_ld_stream_u32(const uint32_t* ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   uint32_t r;
   asm(
@@ -67,7 +67,7 @@ __device__ __forceinline__ uint32_t p12_ld_stream_u32(const uint32_t* ptr) {
 // ---- Coherent L1-cached loads (safe immediately after griddepcontrol.wait on sm_90+) ----
 // On < sm_90 PDL is a no-op and kernels serialize at stream level, so __ldg avoids any
 // scheduling barrier and uses the fast read-only path.
-__device__ __forceinline__ uint4 p12_ld_ca_u4(const uint4* ptr) {
+__device__ __forceinline__ uint4 p11b_ld_ca_u4(const uint4* ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   uint4 r;
   asm("ld.global.ca.v4.u32 {%0,%1,%2,%3}, [%4];"
@@ -79,7 +79,7 @@ __device__ __forceinline__ uint4 p12_ld_ca_u4(const uint4* ptr) {
 #endif
 }
 
-__device__ __forceinline__ uint2 p12_ld_ca_u2(const uint2* ptr) {
+__device__ __forceinline__ uint2 p11b_ld_ca_u2(const uint2* ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   uint2 r;
   asm("ld.global.ca.v2.u32 {%0,%1}, [%2];"
@@ -91,7 +91,7 @@ __device__ __forceinline__ uint2 p12_ld_ca_u2(const uint2* ptr) {
 #endif
 }
 
-__device__ __forceinline__ float4 p12_ld_ca_f4(const float4* ptr) {
+__device__ __forceinline__ float4 p11b_ld_ca_f4(const float4* ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   float4 r;
   asm("ld.global.ca.v4.f32 {%0,%1,%2,%3}, [%4];"
@@ -103,7 +103,7 @@ __device__ __forceinline__ float4 p12_ld_ca_f4(const float4* ptr) {
 #endif
 }
 
-__device__ __forceinline__ int32_t p12_ld_ca_i32(const int32_t* ptr) {
+__device__ __forceinline__ int32_t p11b_ld_ca_i32(const int32_t* ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   int32_t r;
   asm("ld.global.ca.s32 %0, [%1];" : "=r"(r) : "l"(ptr));
@@ -113,7 +113,7 @@ __device__ __forceinline__ int32_t p12_ld_ca_i32(const int32_t* ptr) {
 #endif
 }
 
-__device__ __forceinline__ float p12_ld_ca_f32(const float* ptr) {
+__device__ __forceinline__ float p11b_ld_ca_f32(const float* ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   float r;
   asm("ld.global.ca.f32 %0, [%1];" : "=f"(r) : "l"(ptr));
@@ -123,7 +123,7 @@ __device__ __forceinline__ float p12_ld_ca_f32(const float* ptr) {
 #endif
 }
 
-__device__ __forceinline__ uint16_t p12_ld_ca_u16(const uint16_t* ptr) {
+__device__ __forceinline__ uint16_t p11b_ld_ca_u16(const uint16_t* ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   uint16_t r;
   asm("ld.global.ca.u16 %0, [%1];" : "=h"(r) : "l"(ptr));
@@ -133,18 +133,18 @@ __device__ __forceinline__ uint16_t p12_ld_ca_u16(const uint16_t* ptr) {
 #endif
 }
 
-// ---- Branchless 4-wide __byte_perm (PRMT) P12 LUT decode ----
+// ---- Branchless 4-wide __byte_perm (PRMT) P11B LUT decode ----
 // All production weight/MoE/PLE packers enforce exp_lut[15] == 0 and sm == 0 where code == 15,
 // so 4-wide PRMT decode is 100% bit-exact with zero per-element branches.
-struct P12Lut4 {
+struct P11BLut4 {
   uint32_t w0;  // exp_lut[0..3]
   uint32_t w1;  // exp_lut[4..7]
   uint32_t w2;  // exp_lut[8..11]
   uint32_t w3;  // exp_lut[12..15] (byte 15 == 0)
 };
 
-__device__ __host__ __forceinline__ P12Lut4 p12_make_lut4(uint64_t lo, uint64_t hi) {
-  return P12Lut4{
+__device__ __host__ __forceinline__ P11BLut4 p11b_make_lut4(uint64_t lo, uint64_t hi) {
+  return P11BLut4{
       static_cast<uint32_t>(lo & 0xFFFFFFFFu),
       static_cast<uint32_t>(lo >> 32),
       static_cast<uint32_t>(hi & 0xFFFFFFFFu),
@@ -152,12 +152,12 @@ __device__ __host__ __forceinline__ P12Lut4 p12_make_lut4(uint64_t lo, uint64_t 
   };
 }
 
-__device__ __forceinline__ P12Lut4 p12_load_expert_lut4(const uint8_t* exp_luts, int e) {
+__device__ __forceinline__ P11BLut4 p11b_load_expert_lut4(const uint8_t* exp_luts, int e) {
   const uint4 v = __ldg(reinterpret_cast<const uint4*>(exp_luts + (size_t)e * 16));
-  return P12Lut4{v.x, v.y, v.z, v.w};
+  return P11BLut4{v.x, v.y, v.z, v.w};
 }
 
-__device__ __forceinline__ uint32_t p12_lut_exp4(uint32_t c4, P12Lut4 lut) {
+__device__ __forceinline__ uint32_t p11b_lut_exp4(uint32_t c4, P11BLut4 lut) {
   const uint32_t sel = c4 & 0x7777u;
   const uint32_t e_lo = __byte_perm(lut.w0, lut.w1, sel);
   const uint32_t e_hi = __byte_perm(lut.w2, lut.w3, sel);
@@ -165,9 +165,9 @@ __device__ __forceinline__ uint32_t p12_lut_exp4(uint32_t c4, P12Lut4 lut) {
   return (e_lo & ~m) | (e_hi & m);
 }
 
-__device__ __forceinline__ void p12_decode4_bf16x2(
-    uint32_t sm4, uint32_t c4, P12Lut4 lut, uint32_t& bf01, uint32_t& bf23) {
-  const uint32_t exp4 = p12_lut_exp4(c4, lut);
+__device__ __forceinline__ void p11b_decode4_bf16x2(
+    uint32_t sm4, uint32_t c4, P11BLut4 lut, uint32_t& bf01, uint32_t& bf23) {
+  const uint32_t exp4 = p11b_lut_exp4(c4, lut);
   const uint32_t sm01 = __byte_perm(sm4, 0u, 0x4140u);
   const uint32_t ex01 = __byte_perm(exp4, 0u, 0x4140u);
   bf01 = ((sm01 & 0x00800080u) << 8) | (ex01 << 7) | (sm01 & 0x007F007Fu);
@@ -176,21 +176,21 @@ __device__ __forceinline__ void p12_decode4_bf16x2(
   bf23 = ((sm23 & 0x00800080u) << 8) | (ex23 << 7) | (sm23 & 0x007F007Fu);
 }
 
-__device__ __forceinline__ void p12_decode4_f32(
-    uint32_t sm4, uint32_t c4, P12Lut4 lut,
+__device__ __forceinline__ void p11b_decode4_f32(
+    uint32_t sm4, uint32_t c4, P11BLut4 lut,
     float& w0, float& w1, float& w2, float& w3) {
   uint32_t bf01, bf23;
-  p12_decode4_bf16x2(sm4, c4, lut, bf01, bf23);
+  p11b_decode4_bf16x2(sm4, c4, lut, bf01, bf23);
   w0 = __uint_as_float(bf01 << 16);
   w1 = __uint_as_float(bf01 & 0xFFFF0000u);
   w2 = __uint_as_float(bf23 << 16);
   w3 = __uint_as_float(bf23 & 0xFFFF0000u);
 }
 
-__device__ __forceinline__ void p12_decode4_h2(
-    uint32_t sm4, uint32_t c4, P12Lut4 lut, __half2& h01, __half2& h23) {
+__device__ __forceinline__ void p11b_decode4_h2(
+    uint32_t sm4, uint32_t c4, P11BLut4 lut, __half2& h01, __half2& h23) {
   float w0, w1, w2, w3;
-  p12_decode4_f32(sm4, c4, lut, w0, w1, w2, w3);
+  p11b_decode4_f32(sm4, c4, lut, w0, w1, w2, w3);
   h01 = __floats2half2_rn(w0, w1);
   h23 = __floats2half2_rn(w2, w3);
 }
@@ -199,7 +199,7 @@ __device__ __forceinline__ void p12_decode4_h2(
 // (with e_max - e_min <= 32) bit-exactly into FP16 exact-for-BF16 range [110, 142].
 // Note: FP16 subnormals with exponent 110..112 still hold 7..9 mantissa bits (>= BF16's 7 bits),
 // so EVERY BF16 value in [110, 142] converts to FP16 with zero rounding error!
-__device__ __host__ __forceinline__ int p12_opt_shift_for_range(int e_min, int e_max) {
+__device__ __host__ __forceinline__ int p11b_opt_shift_for_range(int e_min, int e_max) {
   if (e_min >= 110 && e_max <= 142) return 0;
   int s_lo = 110 - e_min;
   if (s_lo < -126) s_lo = -126;
@@ -211,7 +211,7 @@ __device__ __host__ __forceinline__ int p12_opt_shift_for_range(int e_min, int e
   return s;
 }
 
-__device__ __forceinline__ int p12_compute_lut_h16_shift(P12Lut4 lut) {
+__device__ __forceinline__ int p11b_compute_lut_h16_shift(P11BLut4 lut) {
   int e_min = 255, e_max = 0;
   const uint32_t words[4] = {lut.w0, lut.w1, lut.w2, lut.w3 & 0x00FFFFFFu};
 #pragma unroll
@@ -227,10 +227,10 @@ __device__ __forceinline__ int p12_compute_lut_h16_shift(P12Lut4 lut) {
     }
   }
   if (e_min == 255 || (e_min >= 110 && e_max <= 142)) return 0;
-  return p12_opt_shift_for_range(e_min, e_max);
+  return p11b_opt_shift_for_range(e_min, e_max);
 }
 
-__device__ __forceinline__ P12Lut4 p12_shift_lut4(P12Lut4 lut, int shift) {
+__device__ __forceinline__ P11BLut4 p11b_shift_lut4(P11BLut4 lut, int shift) {
   if (shift == 0) return lut;
   uint32_t words[4] = {lut.w0, lut.w1, lut.w2, lut.w3 & 0x00FFFFFFu};
 #pragma unroll
@@ -254,9 +254,9 @@ __device__ __forceinline__ P12Lut4 p12_shift_lut4(P12Lut4 lut, int shift) {
 
 // Extract next exponent window (width <= 30) strictly above prev_max_e.
 // Exponents outside [w_min, w_max] are masked to 0 (which decode to +-0.0 in FP16
-// without any branch or extra instruction in p12_decode4_h2).
-__device__ __forceinline__ bool p12_next_lut_window(
-    P12Lut4 lut_raw, int prev_max_e, P12Lut4& out_lut, int& out_shift, int& out_max_e) {
+// without any branch or extra instruction in p11b_decode4_h2).
+__device__ __forceinline__ bool p11b_next_lut_window(
+    P11BLut4 lut_raw, int prev_max_e, P11BLut4& out_lut, int& out_shift, int& out_max_e) {
   const uint32_t words[4] = {lut_raw.w0, lut_raw.w1, lut_raw.w2, lut_raw.w3 & 0x00FFFFFFu};
   int w_min = 255;
 #pragma unroll
@@ -280,7 +280,7 @@ __device__ __forceinline__ bool p12_next_lut_window(
       if (e >= w_min && e <= w_lim && e > w_max) w_max = e;
     }
   }
-  int s = p12_opt_shift_for_range(w_min, w_max);
+  int s = p11b_opt_shift_for_range(w_min, w_max);
   uint32_t out_w[4];
 #pragma unroll
   for (int wi = 0; wi < 4; ++wi) {
@@ -302,25 +302,25 @@ __device__ __forceinline__ bool p12_next_lut_window(
   return true;
 }
 
-__device__ __forceinline__ float p12_pow2_f32(int exp_shift) {
+__device__ __forceinline__ float p11b_pow2_f32(int exp_shift) {
   return __uint_as_float((uint32_t)(127 + exp_shift) << 23);
 }
 
 // ---- Programmatic Dependent Launch (PDL / griddepcontrol) ----
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-__device__ __forceinline__ void p12_pdl_wait() {
+__device__ __forceinline__ void p11b_pdl_wait() {
   asm volatile("griddepcontrol.wait;" ::: "memory");
 }
-__device__ __forceinline__ void p12_pdl_trigger() {
+__device__ __forceinline__ void p11b_pdl_trigger() {
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 }
 #else
-__device__ __forceinline__ void p12_pdl_wait() {}
-__device__ __forceinline__ void p12_pdl_trigger() {}
+__device__ __forceinline__ void p11b_pdl_wait() {}
+__device__ __forceinline__ void p11b_pdl_trigger() {}
 #endif
 
 template <typename... KArgs, typename... Args>
-inline void p12_launch_pdl(
+inline void p11b_launch_pdl(
     void (*kern)(KArgs...),
     dim3 grid,
     dim3 block,
@@ -361,29 +361,3 @@ inline void p12_launch_pdl(
   }
   kern<<<grid, block, smem, st>>>(args...);
 }
-
-// Canonical 64-byte P12B expert arena header shared by kt-kernel CPU AVX2 arenas
-// and yuzuri GPU arena unpack kernels (FORMAT.md Section 6).
-static constexpr uint32_t P12B_MAGIC = 0x42323150u;  // "P12B" little-endian
-
-struct P12BArenaHeader {
-  uint32_t magic;        // +0  P12B_MAGIC
-  uint32_t version;      // +4
-  uint32_t flags;        // +8
-  uint32_t rows;         // +12
-  uint32_t cols;         // +16
-  uint32_t esc_count;    // +20
-  uint32_t esc_cap;      // +24
-  uint32_t off_sm;       // +28
-  uint32_t off_ex;       // +32
-  uint32_t off_row_esc;  // +36
-  uint32_t off_esc_idx;  // +40
-  uint32_t off_esc_val;  // +44
-  uint8_t  lut[16];      // +48..63
-};
-static_assert(sizeof(P12BArenaHeader) == 64, "P12BArenaHeader must be 64 bytes");
-static_assert(offsetof(P12BArenaHeader, flags) == 8, "flags offset must be 8");
-static_assert(offsetof(P12BArenaHeader, rows) == 12, "rows offset must be 12");
-static_assert(offsetof(P12BArenaHeader, cols) == 16, "cols offset must be 16");
-static_assert(offsetof(P12BArenaHeader, off_row_esc) == 36, "off_row_esc offset must be 36");
-static_assert(offsetof(P12BArenaHeader, lut) == 48, "lut offset must be 48");

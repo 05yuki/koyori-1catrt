@@ -13,7 +13,7 @@
 #include <cstdlib>
 #include <cstdint>
 
-#include "p12_moe_kernel.cuh"
+#include "p11b_moe_kernel.cuh"
 
 extern "C" void onecat_p12_scale_expert_weights(
     const int32_t* expert_ids,
@@ -35,6 +35,7 @@ __global__ void k_bridge_moe_group_and_tiles(
     int E,
     int max_tiles_bound,
     int32_t* __restrict__ order,
+    int32_t* __restrict__ inv_order,
     int32_t* __restrict__ tile_e,
     int32_t* __restrict__ tile_st,
     int32_t* __restrict__ tile_cnt,
@@ -43,6 +44,10 @@ __global__ void k_bridge_moe_group_and_tiles(
   __shared__ int32_t s_off[1024];
   __shared__ int32_t s_nt;
   for (int e = threadIdx.x; e < E; e += blockDim.x) s_cnt[e] = 0;
+  for (int i = threadIdx.x; i < n_pairs; i += blockDim.x) {
+    order[i] = -1;
+    inv_order[i] = -1;
+  }
   __syncthreads();
 
   for (int i = threadIdx.x; i < n_pairs; i += blockDim.x) {
@@ -86,6 +91,7 @@ __global__ void k_bridge_moe_group_and_tiles(
     if (e >= 0 && e < E) {
       int pos = atomicAdd(&s_off[e], 1);
       order[pos] = i;
+      inv_order[i] = pos;
     }
   }
 }
@@ -99,7 +105,9 @@ __global__ void k_bridge_gather_x_h16(
     int top_k) {
   int pos = blockIdx.y;
   if (pos >= n_pairs) return;
-  int tok = order[pos] / top_k;
+  int orig = order[pos];
+  if (orig < 0) return;
+  int tok = orig / top_k;
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if ((H & 7) == 0) {
     int H8 = H >> 3;
@@ -121,10 +129,22 @@ extern "C" OnecatStatus onecat_moe_p12_forward(
     OnecatSession sess,
     const OnecatMoeP12Desc* desc,
     OnecatStream stream) {
-  if (!desc || !desc->hidden_states || !desc->output || !desc->w13_sm || !desc->w2_sm) {
+  if (!desc || !desc->hidden_states || !desc->output ||
+      !desc->w13_sm || !desc->w13_ex || !desc->w13_luts ||
+      !desc->w2_sm || !desc->w2_ex || !desc->w2_luts ||
+      !desc->expert_ids || !desc->expert_weights || !desc->workspace) {
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->num_tokens <= 0) return ONECAT_OK;
+  if (desc->num_experts <= 0 || desc->hidden_size <= 0 ||
+      desc->intermediate_size <= 0 || desc->top_k <= 0 ||
+      ((desc->hidden_size | desc->intermediate_size) & 15) != 0) {
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if ((desc->w13_rowptr != nullptr && (!desc->w13_ecol || !desc->w13_eval)) ||
+      (desc->w2_rowptr != nullptr && (!desc->w2_ecol || !desc->w2_eval))) {
+    return ONECAT_ERR_INVALID_ARG;
+  }
 
   const int M = desc->num_tokens;
   const int E = desc->num_experts;
@@ -207,20 +227,20 @@ extern "C" OnecatStatus onecat_moe_p12_forward(
           const int max_tiles_bound = (n_pairs < tile_ub) ? n_pairs : tile_ub;
           k_bridge_moe_group_and_tiles<<<1, 256, 0, cu_stream>>>(
               desc->expert_ids + (size_t)m0 * top_k,
-              n_pairs, E, max_tiles_bound, order, tile_e, tile_st, tile_cnt, d_num_tiles);
+              n_pairs, E, max_tiles_bound, order, inv_order, tile_e, tile_st, tile_cnt, d_num_tiles);
 
           int vec_elems = ((H & 7) == 0) ? (H >> 3) : (H >> 1);
           k_bridge_gather_x_h16<<<dim3((unsigned)((vec_elems + 255) / 256), (unsigned)n_pairs), 256, 0, cu_stream>>>(
               reinterpret_cast<const __half*>(x_base + (size_t)m0 * (size_t)H * 2u),
               order, x_sorted, n_pairs, H, top_k);
 
-          p12_moe_prefill_wmma_h16(
+          p11b_moe_prefill_wmma_h16(
               desc->w13_sm, desc->w13_ex, desc->w13_rowptr, desc->w13_ecol, desc->w13_eval, desc->w13_luts,
               desc->w2_sm, desc->w2_ex, desc->w2_rowptr, desc->w2_ecol, desc->w2_eval, desc->w2_luts,
               x_sorted, act_sorted, y_sorted,
               tile_e, tile_st, tile_cnt,
               max_tiles_bound, H, N, act_type, (void*)cu_stream);
-          p12_moe_gather_reduce_h16(
+          p11b_moe_gather_reduce_h16(
               y_sorted, order, inv_order, w_ptr,
               y_base + (size_t)m0 * (size_t)H * 2u,
               cm, H, top_k, (void*)cu_stream);
@@ -233,6 +253,13 @@ extern "C" OnecatStatus onecat_moe_p12_forward(
         return ONECAT_OK;
       }
     }
+  }
+
+  const size_t min_ws_1tok =
+      (desc->per_expert_scale != nullptr ? align256((size_t)top_k * sizeof(float)) : 0u)
+      + align256((size_t)top_k * (size_t)N * 2u);
+  if (desc->workspace_bytes < min_ws_1tok) {
+    return ONECAT_ERR_INVALID_ARG;
   }
 
   const size_t fixed_overhead = align256((size_t)(2 * E + 16) * 4u) + 1024u;
@@ -270,11 +297,10 @@ extern "C" OnecatStatus onecat_moe_p12_forward(
     void* mid = ws_base + off;
     off = align256(off + (size_t)n_pairs * (size_t)N * 2u);
 
-    static int force_grouped = -1;
-    if (force_grouped < 0) {
+    static const bool force_grouped = []() {
       const char* v = std::getenv("ONECAT_P12_MOE_GROUPED");
-      force_grouped = (v && v[0] == '1') ? 1 : 0;
-    }
+      return (v && v[0] == '1');
+    }();
     const bool use_grouped = (cm >= 2) && (E <= 1024)
         && (force_grouped || ((size_t)N * (size_t)H >= 900000u) || ((size_t)cm * (size_t)top_k * 4u >= (size_t)E * 3u));
     void* ws_i32 = nullptr;
@@ -290,7 +316,7 @@ extern "C" OnecatStatus onecat_moe_p12_forward(
     }
 
     if (ws_i32 != nullptr && pair_out != nullptr) {
-      p12_moe_fwd_grouped_h16(
+      p11b_moe_fwd_grouped_h16(
           desc->w13_sm, desc->w13_ex, desc->w13_rowptr, desc->w13_ecol, desc->w13_eval, desc->w13_luts,
           desc->w2_sm, desc->w2_ex, desc->w2_rowptr, desc->w2_ecol, desc->w2_eval, desc->w2_luts,
           x_base + (size_t)m0 * (size_t)H * 2u,
@@ -303,7 +329,7 @@ extern "C" OnecatStatus onecat_moe_p12_forward(
           cm, E, H, N, top_k, act_type,
           (void*)cu_stream);
     } else {
-      p12_moe_fwd_h16(
+      p11b_moe_fwd_h16(
           desc->w13_sm, desc->w13_ex, desc->w13_rowptr, desc->w13_ecol, desc->w13_eval, desc->w13_luts,
           desc->w2_sm, desc->w2_ex, desc->w2_rowptr, desc->w2_ecol, desc->w2_eval, desc->w2_luts,
           x_base + (size_t)m0 * (size_t)H * 2u,

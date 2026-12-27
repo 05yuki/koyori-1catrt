@@ -553,7 +553,7 @@ pub struct P11BEx {
 
 #[inline]
 pub fn p11b_pack_enabled() -> bool {
-    std::env::var("ONECAT_PACK_P11B").map(|v| v == "1").unwrap_or(false)
+    std::env::var("ONECAT_PACK_P11B").map(|v| v != "0").unwrap_or(true)
 }
 
 pub fn convert_p12_ex_to_p11b(ex: &[u8], exp_lut: &[u8; 16], rows: usize, cols: usize) -> P11BEx {
@@ -649,7 +649,8 @@ pub fn convert_p12_ex_to_p11b(ex: &[u8], exp_lut: &[u8; 16], rows: usize, cols: 
                 ex3_u32[dst_base + 64 + lane] = (l1a >> 16) | (l1b << 8);
             }
 
-            let base0 = b3_u16.len() as u32;
+            let base0 = u32::try_from(b3_u16.len())
+                .expect("p11b sparse b3 mask count exceeds u32::MAX");
             let m0_idx = (r * n_tiles + t0) * 2;
             meta_u32[m0_idx] = f0;
             meta_u32[m0_idx + 1] = base0;
@@ -659,7 +660,8 @@ pub fn convert_p12_ex_to_p11b(ex: &[u8], exp_lut: &[u8; 16], rows: usize, cols: 
                 }
             }
             if t1 < n_tiles {
-                let base1 = b3_u16.len() as u32;
+                let base1 = u32::try_from(b3_u16.len())
+                    .expect("p11b sparse b3 mask count exceeds u32::MAX");
                 let m1_idx = (r * n_tiles + t1) * 2;
                 meta_u32[m1_idx] = f1;
                 meta_u32[m1_idx + 1] = base1;
@@ -703,43 +705,27 @@ impl P12Packed {
             },
         ];
         let mut final_lut = self.exp_lut;
-        if p11b_pack_enabled() && cols >= 1024 && (cols & 15) == 0 {
+        {
             let p11 = convert_p12_ex_to_p11b(&self.ex, &self.exp_lut, rows, cols);
-            if p11.ex3.len() + p11.meta.len() + p11.b3.len() < self.ex.len() {
-                final_lut = p11.exp_lut;
-                let b3_len = (p11.b3.len() / 2) as i64;
-                out.push(P12TensorBlob {
-                    name: format!("{dst_prefix}.p11b_ex3"),
-                    bytes: p11.ex3,
-                    dtype: "uint8",
-                    shape: vec![rows as i64, (p11.n_pairs * 96 * 4) as i64],
-                });
-                out.push(P12TensorBlob {
-                    name: format!("{dst_prefix}.p11b_meta"),
-                    bytes: p11.meta,
-                    dtype: "uint8",
-                    shape: vec![rows as i64, (p11.n_tiles * 8) as i64],
-                });
-                out.push(P12TensorBlob {
-                    name: format!("{dst_prefix}.p11b_b3"),
-                    bytes: p11.b3,
-                    dtype: "uint8",
-                    shape: vec![b3_len * 2],
-                });
-            } else {
-                out.push(P12TensorBlob {
-                    name: format!("{dst_prefix}.p12_ex"),
-                    bytes: self.ex,
-                    dtype: "uint8",
-                    shape: vec![rows as i64, (cols / 2) as i64],
-                });
-            }
-        } else {
+            final_lut = p11.exp_lut;
+            let b3_len = (p11.b3.len() / 2) as i64;
             out.push(P12TensorBlob {
-                name: format!("{dst_prefix}.p12_ex"),
-                bytes: self.ex,
+                name: format!("{dst_prefix}.p11b_ex3"),
+                bytes: p11.ex3,
                 dtype: "uint8",
-                shape: vec![rows as i64, (cols / 2) as i64],
+                shape: vec![rows as i64, (p11.n_pairs * 96 * 4) as i64],
+            });
+            out.push(P12TensorBlob {
+                name: format!("{dst_prefix}.p11b_meta"),
+                bytes: p11.meta,
+                dtype: "uint8",
+                shape: vec![rows as i64, (p11.n_tiles * 8) as i64],
+            });
+            out.push(P12TensorBlob {
+                name: format!("{dst_prefix}.p11b_b3"),
+                bytes: p11.b3,
+                dtype: "uint8",
+                shape: vec![b3_len * 2],
             });
         }
         out.push(P12TensorBlob {
@@ -785,15 +771,9 @@ pub fn pack_bf16_sharded_blobs(
         packed.push(pack_bf16_to_p12(buf, rows, cols)?);
     }
     let max_esc = packed.iter().map(|x| x.ecol.len()).max().unwrap_or(0);
-    let try_p11b = p11b_pack_enabled() && cols >= 1024 && (cols & 15) == 0;
-    let p11b_per_rank: Option<Vec<P11BEx>> = if try_p11b {
-        let v: Vec<P11BEx> = packed.iter().map(|x| convert_p12_ex_to_p11b(&x.ex, &x.exp_lut, rows, cols)).collect();
-        let max_b3_bytes = v.iter().map(|p| p.b3.len()).max().unwrap_or(2);
-        let p11_rank_bytes = v[0].ex3.len() + v[0].meta.len() + max_b3_bytes;
-        if p11_rank_bytes < packed[0].ex.len() { Some(v) } else { None }
-    } else {
-        None
-    };
+    let p11b_per_rank: Option<Vec<P11BEx>> = Some(
+        packed.iter().map(|x| convert_p12_ex_to_p11b(&x.ex, &x.exp_lut, rows, cols)).collect()
+    );
     let (mut sm_r, mut ex_r, mut lut_r) = (Vec::with_capacity(tp), Vec::with_capacity(tp), Vec::with_capacity(tp));
     let (mut rp_r, mut ec_r, mut ev_r) = (Vec::with_capacity(tp), Vec::with_capacity(tp), Vec::with_capacity(tp));
     for (rk, x) in packed.into_iter().enumerate() {
@@ -867,6 +847,75 @@ pub struct P12MoePacked {
 
 /// Packs a contiguous BF16 `[E, rows_per_expert, cols]` tensor into per-expert-LUT P12 format.
 /// Automatically parallelizes across experts using `std::thread::available_parallelism()`.
+/// Encodes a flat packed-nibble 4-bit code stream into the single-buffer `split_planes.cuh` p11b arena:
+///   [u64 mask_byte_offset] [n_pairs * 100 u32 (96 ex3 words + 4 meta words)] [nnz u16 b3 masks]
+fn encode_split_planes_from_nibbles(nibbles: &[u8], total_elems: usize) -> Vec<u8> {
+    let n_pairs = (total_elems + 1023) / 1024;
+    let mut pairs_u32 = vec![0u32; n_pairs * 100];
+    let mut masks_u16: Vec<u16> = Vec::with_capacity(n_pairs * 12);
+
+    #[inline]
+    fn get_code(nibbles: &[u8], idx: usize, total_elems: usize) -> u32 {
+        if idx >= total_elems {
+            return 0;
+        }
+        let b = nibbles[idx >> 1];
+        if (idx & 1) == 0 { (b & 0xF) as u32 } else { (b >> 4) as u32 }
+    }
+
+    for pair in 0..n_pairs {
+        let base_elem = pair * 1024;
+        let out_p = &mut pairs_u32[pair * 100..(pair + 1) * 100];
+        let mut low_a = [0u64; 32];
+        let mut low_b = [0u64; 32];
+        let mut flags = [0u32; 2];
+        let mut bases = [0u32; 2];
+        for t in 0..2usize {
+            bases[t] = u32::try_from(masks_u16.len())
+                .expect("p11b split-plane mask count exceeds u32::MAX");
+            let mut fl = 0u32;
+            for lane in 0..32usize {
+                let elem0 = base_elem + t * 512 + lane * 16;
+                let mut lo = 0u64;
+                let mut hi = 0u16;
+                for i in 0..16usize {
+                    let c = get_code(nibbles, elem0 + i, total_elems);
+                    lo |= ((c & 7) as u64) << (3 * i);
+                    hi |= (((c >> 3) & 1) as u16) << i;
+                }
+                if t == 0 { low_a[lane] = lo; } else { low_b[lane] = lo; }
+                if hi != 0 {
+                    fl |= 1u32 << lane;
+                    masks_u16.push(hi);
+                }
+            }
+            flags[t] = fl;
+        }
+        for lane in 0..32usize {
+            let a = low_a[lane];
+            let b = low_b[lane];
+            out_p[lane] = a as u32;
+            out_p[32 + lane] = ((a >> 32) | (b << 16)) as u32;
+            out_p[64 + lane] = (b >> 16) as u32;
+        }
+        out_p[96] = flags[0];
+        out_p[97] = bases[0];
+        out_p[98] = flags[1];
+        out_p[99] = bases[1];
+    }
+
+    let mask_byte_offset = (8 + pairs_u32.len() * 4) as u64;
+    let mut out = Vec::with_capacity(mask_byte_offset as usize + masks_u16.len() * 2);
+    out.extend_from_slice(&mask_byte_offset.to_le_bytes());
+    for w in pairs_u32 {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    for m in masks_u16 {
+        out.extend_from_slice(&m.to_le_bytes());
+    }
+    out
+}
+
 pub fn pack_bf16_moe_to_p12(
     bf16_bytes: &[u8],
     num_experts: usize,
@@ -944,10 +993,30 @@ pub fn pack_bf16_moe_to_p12(
     let mut eval = Vec::with_capacity(total_esc);
     rowptr.push(0i32);
 
+    // Reorder each expert LUT by descending frequency so top-8 exponents take codes 0..7 (b3 == 0),
+    // then encode the flattened 4-bit codes into the single-buffer split_planes.cuh p11b format.
     for p in packed_experts {
         sm.extend_from_slice(&p.sm);
-        ex.extend_from_slice(&p.ex);
-        luts.extend_from_slice(&p.exp_lut);
+        let mut freq = [0u64; 16];
+        for &b in &p.ex {
+            freq[(b & 0xF) as usize] += 1;
+            freq[(b >> 4) as usize] += 1;
+        }
+        let mut order: [usize; 15] = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14];
+        order.sort_by(|&a, &b| freq[b].cmp(&freq[a]).then_with(|| a.cmp(&b)));
+        let mut old_to_new = [15u8; 16];
+        let mut new_lut = [0u8; 16];
+        for (new_c, &old_c) in order.iter().enumerate() {
+            old_to_new[old_c] = new_c as u8;
+            new_lut[new_c] = p.exp_lut[old_c];
+        }
+        new_lut[15] = p.exp_lut[15];
+        luts.extend_from_slice(&new_lut);
+        for &b in &p.ex {
+            let c0 = old_to_new[(b & 0xF) as usize];
+            let c1 = old_to_new[(b >> 4) as usize];
+            ex.push(c0 | (c1 << 4));
+        }
         let base_esc = ecol.len() as i32;
         for &rp in p.rowptr.iter().skip(1) {
             rowptr.push(base_esc + rp);
@@ -956,12 +1025,15 @@ pub fn pack_bf16_moe_to_p12(
         eval.extend_from_slice(&p.eval);
     }
 
+    let total_elems = total_rows * cols;
+    let ex_split = encode_split_planes_from_nibbles(&ex, total_elems);
+
     Ok(P12MoePacked {
         num_experts,
         rows_per_expert,
         cols,
         sm,
-        ex,
+        ex: ex_split,
         luts,
         rowptr,
         ecol,
@@ -974,7 +1046,7 @@ impl P12MoePacked {
         let total_rows = (self.num_experts * self.rows_per_expert) as i64;
         let mut out = vec![
             P12TensorBlob { name: format!("{dst_prefix}.p12_sm"), bytes: self.sm.clone(), dtype: "uint8", shape: vec![total_rows, self.cols as i64] },
-            P12TensorBlob { name: format!("{dst_prefix}.p12_ex"), bytes: self.ex.clone(), dtype: "uint8", shape: vec![total_rows, (self.cols / 2) as i64] },
+            P12TensorBlob { name: format!("{dst_prefix}.p12_ex"), bytes: self.ex.clone(), dtype: "uint8", shape: vec![self.ex.len() as i64] },
             P12TensorBlob { name: format!("{dst_prefix}.p12_lut"), bytes: self.luts.clone(), dtype: "uint8", shape: vec![self.num_experts as i64, 16] },
         ];
         if !self.ecol.is_empty() {
@@ -1178,8 +1250,26 @@ mod tests {
                     let orig = u16::from_le_bytes([data[idx * 2], data[idx * 2 + 1]]);
                     let norm = if (orig & 0x7FFF) == 0 { 0u16 } else { orig };
                     let sm = moe.sm[gr * cols + c];
-                    let eb = moe.ex[gr * (cols / 2) + (c / 2)];
-                    let code = if (c & 1) == 0 { eb & 0xF } else { eb >> 4 };
+                    let flat_idx = gr * cols + c;
+                    let pair = flat_idx / 1024;
+                    let t = (flat_idx / 512) % 2;
+                    let lane = (flat_idx / 16) % 32;
+                    let sub = flat_idx % 16;
+                    let p_off = 8 + pair * 400;
+                    let rd_u32 = |i: usize| u32::from_le_bytes(moe.ex[p_off + i * 4..p_off + i * 4 + 4].try_into().unwrap());
+                    let w0 = rd_u32(lane) as u64;
+                    let w1 = rd_u32(32 + lane) as u64;
+                    let w2 = rd_u32(64 + lane) as u64;
+                    let lo = if t == 0 { w0 | ((w1 & 0xFFFF) << 32) } else { (w1 >> 16) | (w2 << 16) };
+                    let flags = rd_u32(96 + 2 * t);
+                    let base = rd_u32(97 + 2 * t) as usize;
+                    let hi = if (flags & (1u32 << lane)) != 0 {
+                        let mask_off = u64::from_le_bytes(moe.ex[0..8].try_into().unwrap()) as usize;
+                        let rank = (flags & ((1u32 << lane) - 1)).count_ones() as usize;
+                        let mo = mask_off + (base + rank) * 2;
+                        u16::from_le_bytes([moe.ex[mo], moe.ex[mo + 1]]) as u64
+                    } else { 0u64 };
+                    let code = (((lo >> (3 * sub)) & 7) | (((hi >> sub) & 1) << 3)) as u8;
                     let got = if code < 15 {
                         let exp = lut[code as usize] as u16;
                         (((sm as u16) & 0x80) << 8) | (exp << 7) | ((sm as u16) & 0x7F)
