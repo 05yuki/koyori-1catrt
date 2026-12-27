@@ -12,10 +12,17 @@ else
   KOYORI_ROOT="$REPO_ROOT/../LLM-Fold12"
 fi
 TARGET="${1:-$HOME/1CatRT}"
-if [[ ! -f "$KOYORI_ROOT/csrc/p12_moe.cu" || ! -f "$KOYORI_ROOT/csrc/p12_common.cuh" ]]; then
+if [[ ! -f "$KOYORI_ROOT/csrc/p11b_moe.cu" || ! -f "$KOYORI_ROOT/csrc/p11b_common.cuh" ]]; then
   echo "[Koyori-1CatRT] Core Koyori checkout not found at $KOYORI_ROOT (set KOYORI_DIR=/path/to/koyori)" >&2
   exit 1
 fi
+# The bridge uses the overlay's adapted kernels, not the standalone core ABI.
+for header in p11b_moe_kernel.cuh runtime.cuh split_planes.cuh; do
+  if [[ ! -f "$MOD_DIR/overlay/csrc/sm70/kernels/moe/$header" ]]; then
+    echo "[Koyori-1CatRT] Missing overlay header: $header" >&2
+    exit 1
+  fi
+done
 PIN_FILE="$MOD_DIR/koyori_commit.txt"
 [[ -f "$PIN_FILE" ]] || PIN_FILE="$MOD_DIR/fold12_commit.txt"
 if [[ -f "$PIN_FILE" ]] && git -C "$KOYORI_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
@@ -31,9 +38,5 @@ fi
 echo "[Koyori-1CatRT] Applying patch + overlay to $TARGET (base $(cat "$MOD_DIR/base_commit.txt"))"
 git -C "$TARGET" apply --check "$MOD_DIR/1catrt_p12_mod.patch"
 git -C "$TARGET" apply "$MOD_DIR/1catrt_p12_mod.patch"
-if [[ -d "$MOD_DIR/overlay" ]]; then
-  cp -a "$MOD_DIR/overlay/." "$TARGET/"
-fi
-cp -f "$KOYORI_ROOT/csrc/p12_moe.cu" "$TARGET/csrc/sm70/kernels/moe/p12_moe_kernel.cuh"
-cp -f "$KOYORI_ROOT/csrc/p12_common.cuh" "$TARGET/csrc/sm70/kernels/moe/p12_common.cuh"
+cp -a "$MOD_DIR/overlay/." "$TARGET/"
 echo "[Koyori-1CatRT] Done. Rebuild lib1cat_sm70.so and cargo build --release --bin onecat."
