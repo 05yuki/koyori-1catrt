@@ -391,7 +391,7 @@ __device__ __forceinline__ float dot8_h2_u4(
   return acc;
 }
 
-template <int M_BATCH, bool kAligned1024>
+template <int M_BATCH, bool kAligned1024, bool Paired = false>
 __global__ void __launch_bounds__(128, M_BATCH <= 4 ? 8 : 4)
 k_gemv_p11b_h16(
     const uint8_t* __restrict__ sm,
@@ -427,8 +427,7 @@ k_gemv_p11b_h16(
 #pragma unroll
   for (int m = 0; m < M_BATCH; ++m) acc[m] = 0.0f;
 
-  auto step16 = [&](int q, uint32_t g0, uint32_t g1, uint32_t g2, uint32_t g3, uint2 meta) {
-    const uint4 v4 = __ldcs(a16 + q);
+  auto step16 = [&](int q, uint4 v4, uint32_t g0, uint32_t g1, uint32_t g2, uint32_t g3, uint2 meta, uint32_t b3) {
     float w0, w1, w2, w3, w4, w5, w6, w7;
     if (__builtin_expect(meta.x == 0u, 1)) {
       decode4_f32_p11b_nob3(v4.x, g0, lut, w0, w1, w2, w3);
@@ -446,9 +445,9 @@ k_gemv_p11b_h16(
                              __ldg(x8_base + static_cast<size_t>(m) * n8 + (q << 1) + 1), acc[m]);
       }
     } else {
-      uint32_t b3 = 0u;
-      if ((meta.x >> lane) & 1u) {
-        b3 = static_cast<uint32_t>(__ldg(b3_vals + meta.y + __popc(meta.x & lane_mask_lt)));
+      if constexpr (!Paired) {
+        if ((meta.x >> lane) & 1u)
+          b3 = __ldg(b3_vals + meta.y + __popc(meta.x & lane_mask_lt));
       }
       decode4_f32_p11b(v4.x, g0, b3 & 0xFu, lut, w0, w1, w2, w3);
       decode4_f32_p11b(v4.y, g1, (b3 >> 4) & 0xFu, lut, w4, w5, w6, w7);
@@ -475,23 +474,48 @@ k_gemv_p11b_h16(
     const uint32_t u2 = __ldcs(e3_ptr + 64);
     e3_ptr += 96;
 
-    const int q0 = t0 * 32 + lane;
-    if (kAligned1024 || q0 < n16) {
+    if constexpr (Paired) {
+      const int q0 = t0 * 32 + lane;
+      const int q1 = q0 + 32;
+      const bool valid0 = kAligned1024 || q0 < n16;
+      const bool valid1 = kAligned1024 || q1 < n16;
+      // Issue both independent planes before consuming either sparse mask.
       const uint2 m0 = __ldg(meta_row + t0);
-      step16(q0,
-             u0 & 0xFFFu, (u0 >> 12) & 0xFFFu,
-             (u0 >> 24) | ((u1 & 0xFu) << 8), (u1 >> 4) & 0xFFFu,
-             m0);
-    }
+      const uint2 m1 = (kAligned1024 || t1 < n_tiles) ? __ldg(meta_row + t1) : uint2{};
+      const uint4 v0 = valid0 ? __ldcs(a16 + q0) : uint4{};
+      const uint4 v1 = valid1 ? __ldcs(a16 + q1) : uint4{};
+      auto high = [&](uint2 m, bool valid) -> uint32_t {
+        if (valid && ((m.x >> lane) & 1u))
+          return __ldg(b3_vals + m.y + __popc(m.x & lane_mask_lt));
+        return 0u;
+      };
+      const uint32_t b0 = high(m0, valid0);
+      const uint32_t b1 = high(m1, valid1);
+      if (valid0)
+        step16(q0, v0, u0 & 0xFFFu, (u0 >> 12) & 0xFFFu,
+               (u0 >> 24) | ((u1 & 0xFu) << 8), (u1 >> 4) & 0xFFFu, m0, b0);
+      if (valid1)
+        step16(q1, v1, (u1 >> 16) & 0xFFFu, (u1 >> 28) | ((u2 & 0xFFu) << 4),
+               (u2 >> 8) & 0xFFFu, u2 >> 20, m1, b1);
+    } else {
+      const int q0 = t0 * 32 + lane;
+      if (kAligned1024 || q0 < n16) {
+        const uint2 m0 = __ldg(meta_row + t0);
+        step16(q0, __ldcs(a16 + q0),
+               u0 & 0xFFFu, (u0 >> 12) & 0xFFFu,
+               (u0 >> 24) | ((u1 & 0xFu) << 8), (u1 >> 4) & 0xFFFu,
+               m0, 0u);
+      }
 
-    if (kAligned1024 || t1 < n_tiles) {
-      const int q1 = t1 * 32 + lane;
-      if (kAligned1024 || q1 < n16) {
-        const uint2 m1 = __ldg(meta_row + t1);
-        step16(q1,
-               (u1 >> 16) & 0xFFFu, (u1 >> 28) | ((u2 & 0xFFu) << 4),
-               (u2 >> 8) & 0xFFFu, u2 >> 20,
-               m1);
+      if (kAligned1024 || t1 < n_tiles) {
+        const int q1 = t1 * 32 + lane;
+        if (kAligned1024 || q1 < n16) {
+          const uint2 m1 = __ldg(meta_row + t1);
+          step16(q1, __ldcs(a16 + q1),
+                 (u1 >> 16) & 0xFFFu, (u1 >> 28) | ((u2 & 0xFFu) << 4),
+                 (u2 >> 8) & 0xFFFu, u2 >> 20,
+                 m1, 0u);
+        }
       }
     }
   }
@@ -593,6 +617,7 @@ k_unpack_p11b_h16_range(
   }
 }
 
+template <bool Paired = false>
 inline void launch_p11b_gemv(
     const uint8_t* sm, const uint32_t* ex3_w, const uint2* tile_meta3,
     const uint16_t* b3_vals, const uint8_t* lut,
@@ -605,10 +630,10 @@ inline void launch_p11b_gemv(
   auto run = [&](auto mb_tag) {
     constexpr int M = decltype(mb_tag)::value;
     if (aligned) {
-      k_gemv_p11b_h16<M, true><<<grid, block, 0, stream>>>(
+      k_gemv_p11b_h16<M, true, Paired><<<grid, block, 0, stream>>>(
           sm, ex3_w, tile_meta3, b3_vals, lut, rowptr, ecol, eval, bias, x, y, rows, cols, has_esc);
     } else {
-      k_gemv_p11b_h16<M, false><<<grid, block, 0, stream>>>(
+      k_gemv_p11b_h16<M, false, Paired><<<grid, block, 0, stream>>>(
           sm, ex3_w, tile_meta3, b3_vals, lut, rowptr, ecol, eval, bias, x, y, rows, cols, has_esc);
     }
   };

@@ -14,6 +14,8 @@
 #include <cuda_fp16.h>
 #include <stdint.h>
 #include <cstdio>
+#include <map>
+#include <tuple>
 #include <unordered_map>
 
 namespace {
@@ -682,38 +684,31 @@ k_p11b_hmma_bk128_n8_m8_split4(
   }
 }
 
-// Live 3-way selector (0=gemv, 1=hmma_n32, 2=hmma_n8) for general p11b GEMM.
-template <typename GemvFn, typename N32Fn, typename N8Fn>
-int p11b_select_kernel3_live(
+// Live selector (0=gemv, 1=hmma_n32, 2=hmma_n8, 3=paired GEMV) for general p11b GEMM.
+template <typename GemvFn, typename PairFn, typename N32Fn, typename N8Fn>
+int p11b_select_kernel_live(
     int m, int n, int k, int has_esc, bool allow_n32, bool allow_n8,
     cudaStream_t cu_stream,
-    GemvFn&& run_gemv, N32Fn&& run_n32, N8Fn&& run_n8) {
+    GemvFn&& run_gemv, PairFn&& run_pair, N32Fn&& run_n32, N8Fn&& run_n8) {
   int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
-  thread_local std::unordered_map<uint64_t, int> cache;
-  const uint64_t key = ((static_cast<uint64_t>(dev) & 0xFu) << 60)
-                     | ((static_cast<uint64_t>(has_esc != 0 ? 1 : 0)) << 59)
-                     | (0x11ull << 48)
-                     | ((static_cast<uint64_t>(m) & 0xFFull) << 40)
-                     | ((static_cast<uint64_t>(n) & 0xFFFFFull) << 20)
-                     | (static_cast<uint64_t>(k) & 0xFFFFFull);
+  if (cudaGetDevice(&dev) != cudaSuccess) return 0;
+  using Key = std::tuple<int, int, int, int, bool>;
+  thread_local std::map<Key, int> cache;
+  const Key key{dev, m, n, k, has_esc != 0};
   auto it = cache.find(key);
   if (it != cache.end()) return it->second;
-  auto fallback_choice = [&]() -> int {
-    if (m >= 6 && allow_n32) return 1;
-    if (m >= 6 && allow_n8) return 2;
-    return 0;
-  };
+  // Capture and timing errors use the original GEMV without a shape heuristic.
+  constexpr int fallback_choice = 0;
   cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
   if (cudaStreamIsCapturing(cu_stream, &cap_st) != cudaSuccess ||
       cap_st != cudaStreamCaptureStatusNone) {
-    return fallback_choice();
+    return fallback_choice;
   }
   cudaEvent_t e0 = nullptr, e1 = nullptr;
   if (cudaEventCreate(&e0) != cudaSuccess || cudaEventCreate(&e1) != cudaSuccess) {
     if (e0) cudaEventDestroy(e0);
     if (e1) cudaEventDestroy(e1);
-    return fallback_choice();
+    return fallback_choice;
   }
   constexpr int kIters = 3;
   bool ok = true;
@@ -736,24 +731,27 @@ int p11b_select_kernel3_live(
     return ms;
   };
   const float ms_gemv = bench(run_gemv);
+  const float ms_pair = bench(run_pair);
   const float ms_n32 = allow_n32 ? bench(run_n32) : 1e9f;
   const float ms_n8  = allow_n8  ? bench(run_n8)  : 1e9f;
   cudaEventDestroy(e0);
   cudaEventDestroy(e1);
-  if (!ok) return fallback_choice();
+  if (!ok) return fallback_choice;
 
   int winner = 0;
   float best = ms_gemv;
+  if (ms_pair < best) { best = ms_pair; winner = 3; }
   if (ms_n32 < best) { best = ms_n32; winner = 1; }
   if (ms_n8 < best)  { best = ms_n8;  winner = 2; }
   cache.emplace(key, winner);
   if (dev == 0) {
-    const char* wname = (winner == 1) ? "hmma_n32" : ((winner == 2) ? "hmma_n8" : "gemv");
+    const char* wname = (winner == 3) ? "gemv_pair" : (winner == 1) ? "hmma_n32" : ((winner == 2) ? "hmma_n8" : "gemv");
     std::fprintf(
         stderr,
-        "[p11b-autotune] op=gemm m=%d n=%d k=%d us_gemv=%.1f us_n32=%.1f us_n8=%.1f winner=%s\n",
+        "[p11b-autotune] op=gemm m=%d n=%d k=%d us_gemv=%.1f us_pair=%.1f us_n32=%.1f us_n8=%.1f winner=%s\n",
         m, n, k,
         (ms_gemv * 1000.0f) / kIters,
+        (ms_pair * 1000.0f) / kIters,
         allow_n32 ? (ms_n32 * 1000.0f) / kIters : -1.0f,
         allow_n8  ? (ms_n8  * 1000.0f) / kIters : -1.0f,
         wname);
@@ -869,8 +867,8 @@ bool launch_gemv_batch(
     cudaStream_t cu_stream) {
   if (d->p11b_ex3 != nullptr) {
     const int has_esc = (d->num_escapes > 0 && d->rowptr != nullptr) ? 1 : 0;
-    auto run_gemv = [&]() {
-      onecat::sm70::p11b_detail::launch_p11b_gemv(
+    auto dispatch = [&](auto paired) {
+      onecat::sm70::p11b_detail::launch_p11b_gemv<decltype(paired)::value>(
           static_cast<const uint8_t*>(d->sm),
           static_cast<const uint32_t*>(d->p11b_ex3),
           static_cast<const uint2*>(d->p11b_meta),
@@ -884,7 +882,9 @@ bool launch_gemv_batch(
     };
     const bool allow_n32 = (m_batch >= 2 && m_batch <= 8 && (d->n & 31) == 0 && (d->k & 63) == 0);
     const bool allow_n8  = (m_batch >= 2 && m_batch <= 8 && (d->n & 7) == 0 && (d->k & 127) == 0);
-    if (allow_n32 || allow_n8) {
+    auto run_gemv = [&]() { dispatch(std::false_type{}); };
+    auto run_pair = [&]() { dispatch(std::true_type{}); };
+    {
       auto run_n32_nodp = [&]() {
         k_p11b_hmma_bk128_n32_m8<0><<<d->n / 32, 256, 0, cu_stream>>>(
             static_cast<const uint8_t*>(d->sm),
@@ -927,9 +927,10 @@ bool launch_gemv_batch(
         if (has_esc) run_n8_impl(std::true_type{}, std::integral_constant<int, 0>{});
         else run_n8_impl(std::false_type{}, std::integral_constant<int, 0>{});
       };
-      const int winner = p11b_select_kernel3_live(
+      const int winner = p11b_select_kernel_live(
           m_batch, d->n, d->k, has_esc, allow_n32, allow_n8, cu_stream,
-          run_gemv, run_n32_nodp, run_n8_nodp);
+          run_gemv, run_pair, run_n32_nodp, run_n8_nodp);
+      if (winner == 3) { run_pair(); return false; }
       const bool fuse_dp4 = allow_fused_dp && d->dp_push_gen != nullptr &&
           d->dp_world_size == 4 && p11b_dp_slots_valid(d);
       if (winner == 1) {
