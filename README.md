@@ -13,7 +13,7 @@ Models stay unmodified BF16 Hugging Face checkpoints on disk; Koyori packs eligi
 ## Structure
 
 - [`1catrt_mod/1catrt_p12_mod.patch`](1catrt_mod/1catrt_p12_mod.patch) — minimal upstream hook patch against `1CatRT` base commit [`1catrt_mod/base_commit.txt`](1catrt_mod/base_commit.txt)
-- [`1catrt_mod/overlay/`](1catrt_mod/overlay) — self-contained Koyori `p12` modules (SM70 `p12_gemm.cu`, `p12_hmma_loader.cuh`, `p12_kv_codec.cuh`, `paged_attn_prefill_d512_fold12.cuh`, `moe_p12_bridge.cu`, `p12_common.cuh`, `p12_moe_kernel.cuh`, `p12_pack.rs`, `p12_ffi.rs`, `vmm_fold12.rs`, `p12_linear.rs`, `cpu_kv_fold12.rs`, `swa_ring_fold12.rs`, `ple_p12.rs`)
+- [`1catrt_mod/overlay/`](1catrt_mod/overlay) — self-contained Koyori `p11b` modules (SM70 `p11b_gemv.cuh`, `p12_gemm.cu`, `p12_hmma_loader.cuh`, `p12_kv_codec.cuh`, `paged_attn_prefill_d512_fold12.cuh`, `moe_p12_bridge.cu`, `p11b_moe_kernel.cuh`, `runtime.cuh`, `split_planes.cuh`, `p12_pack.rs`, `p12_ffi.rs`, `vmm_fold12.rs`, `p12_linear.rs`, `cpu_kv_fold12.rs`, `swa_ring_fold12.rs`, `ple_p12.rs`)
 - [`tools/plan_1catrt.py`](tools/plan_1catrt.py) — automatic VRAM / chunk / concurrency / speculative planner (zero manual overrides)
 - [`tools/release_pass.sh`](tools/release_pass.sh) — automated 10-config release pass with AnTT/Rattle proof gate and cell-by-cell regression audit
 - [`serve.sh`](serve.sh) — one-command auto-pack and serve launcher
