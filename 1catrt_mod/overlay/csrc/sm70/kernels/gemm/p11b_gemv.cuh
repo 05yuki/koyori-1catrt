@@ -992,6 +992,7 @@ k_gemv_p11b_h16(
   }
 }
 
+template <bool kAligned1024 = false>
 static __global__ void __launch_bounds__(128, 8)
 k_unpack_p11b_h16_range(
     const uint8_t* __restrict__ sm,
@@ -1054,7 +1055,8 @@ k_unpack_p11b_h16_range(
     }
   };
 
-  for (int p = 0; p < n_pairs; ++p) {
+  const int full_pairs = kAligned1024 ? n_pairs : (n16 >> 6);
+  for (int p = 0; p < full_pairs; ++p) {
     const int t0 = p << 1;
     const int t1 = t0 + 1;
     const uint32_t u0 = __ldcs(e3_ptr);
@@ -1064,23 +1066,46 @@ k_unpack_p11b_h16_range(
 
     const int q0 = t0 * 32 + lane;
     const int q1 = t1 * 32 + lane;
-    const bool act0 = (q0 < n16);
-    const bool act1 = (t1 < n_tiles) && (q1 < n16);
-    uint4 v0 = make_uint4(0u, 0u, 0u, 0u), v1 = make_uint4(0u, 0u, 0u, 0u);
-    uint2 m0 = make_uint2(0u, 0u), m1 = make_uint2(0u, 0u);
-    if (act0) { v0 = __ldcs(a16 + q0); m0 = __ldg(meta_row + t0); }
-    if (act1) { v1 = __ldcs(a16 + q1); m1 = __ldg(meta_row + t1); }
-    const uint32_t b3_0 = (act0 && m0.x != 0u && ((m0.x >> lane) & 1u))
+    const uint4 v0 = __ldcs(a16 + q0);
+    const uint2 m0 = __ldg(meta_row + t0);
+    const uint4 v1 = __ldcs(a16 + q1);
+    const uint2 m1 = __ldg(meta_row + t1);
+    const uint32_t b3_0 = (m0.x != 0u && ((m0.x >> lane) & 1u))
         ? static_cast<uint32_t>(__ldg(b3_vals + m0.y + __popc(m0.x & lane_mask_lt))) : 0u;
-    const uint32_t b3_1 = (act1 && m1.x != 0u && ((m1.x >> lane) & 1u))
+    const uint32_t b3_1 = (m1.x != 0u && ((m1.x >> lane) & 1u))
         ? static_cast<uint32_t>(__ldg(b3_vals + m1.y + __popc(m1.x & lane_mask_lt))) : 0u;
-    if (act0) {
-      emit16(q0, v0, u0 & 0xFFFu, (u0 >> 12) & 0xFFFu,
-             (u0 >> 24) | ((u1 & 0xFu) << 8), (u1 >> 4) & 0xFFFu, b3_0);
-    }
-    if (act1) {
-      emit16(q1, v1, (u1 >> 16) & 0xFFFu, (u1 >> 28) | ((u2 & 0xFFu) << 4),
-             (u2 >> 8) & 0xFFFu, u2 >> 20, b3_1);
+    emit16(q0, v0, u0 & 0xFFFu, (u0 >> 12) & 0xFFFu,
+           (u0 >> 24) | ((u1 & 0xFu) << 8), (u1 >> 4) & 0xFFFu, b3_0);
+    emit16(q1, v1, (u1 >> 16) & 0xFFFu, (u1 >> 28) | ((u2 & 0xFFu) << 4),
+           (u2 >> 8) & 0xFFFu, u2 >> 20, b3_1);
+  }
+  if constexpr (!kAligned1024) {
+    if (full_pairs < n_pairs) {
+      const int t0 = full_pairs << 1;
+      const int t1 = t0 + 1;
+      const uint32_t u0 = __ldcs(e3_ptr);
+      const uint32_t u1 = __ldcs(e3_ptr + 32);
+      const uint32_t u2 = __ldcs(e3_ptr + 64);
+      const int q0 = t0 * 32 + lane;
+      const int q1 = t1 * 32 + lane;
+      const bool act0 = (q0 < n16);
+      const bool act1 = (t1 < n_tiles) && (q1 < n16);
+      if (act0) {
+        const uint4 v0 = __ldcs(a16 + q0);
+        const uint2 m0 = __ldg(meta_row + t0);
+        const uint32_t b3_0 = (m0.x != 0u && ((m0.x >> lane) & 1u))
+            ? static_cast<uint32_t>(__ldg(b3_vals + m0.y + __popc(m0.x & lane_mask_lt))) : 0u;
+        emit16(q0, v0, u0 & 0xFFFu, (u0 >> 12) & 0xFFFu,
+               (u0 >> 24) | ((u1 & 0xFu) << 8), (u1 >> 4) & 0xFFFu, b3_0);
+      }
+      if (act1) {
+        const uint4 v1 = __ldcs(a16 + q1);
+        const uint2 m1 = __ldg(meta_row + t1);
+        const uint32_t b3_1 = (m1.x != 0u && ((m1.x >> lane) & 1u))
+            ? static_cast<uint32_t>(__ldg(b3_vals + m1.y + __popc(m1.x & lane_mask_lt))) : 0u;
+        emit16(q1, v1, (u1 >> 16) & 0xFFFu, (u1 >> 28) | ((u2 & 0xFFu) << 4),
+               (u2 >> 8) & 0xFFFu, u2 >> 20, b3_1);
+      }
     }
   }
 
@@ -1826,12 +1851,12 @@ k_gemv_p11b_h16_split4(
     const __half* __restrict__ bias,
     const __half* __restrict__ x,
     __half* __restrict__ y0, __half* __restrict__ y1,
-    __half* __restrict__ y2, __half* __restrict__ y3,
-    int d0, int d1, int d2, int d3, int cols, int has_escapes) {
+    __half* __restrict__ y2, __half* __restrict__ y3, __half* __restrict__ y4,
+    int d0, int d1, int d2, int d3, int d4, int cols, int has_escapes) {
   const int warp_in_blk = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int r = (blockIdx.x << 2) + warp_in_blk;
-  const int rows = d0 + d1 + d2 + d3;
+  const int rows = d0 + d1 + d2 + d3 + d4;
   if (r >= rows) return;
 
   const P11BLut4 lut = load_lut4(exp_lut);
@@ -2009,22 +2034,24 @@ k_gemv_p11b_h16_split4(
     if (lane == 0) {
       if (bias != nullptr) a += __half2float(__ldg(bias + r));
       const __half out_h = __float2half_rn(a);
+      const int d0123 = d012 + d3;
       if (r < d0) y0[static_cast<size_t>(m) * d0 + r] = out_h;
       else if (r < d01) y1[static_cast<size_t>(m) * d1 + (r - d0)] = out_h;
       else if (r < d012) y2[static_cast<size_t>(m) * d2 + (r - d01)] = out_h;
-      else y3[static_cast<size_t>(m) * d3 + (r - d012)] = out_h;
+      else if (r < d0123) y3[static_cast<size_t>(m) * d3 + (r - d012)] = out_h;
+      else y4[static_cast<size_t>(m) * d4 + (r - d0123)] = out_h;
     }
   }
 }
 
-inline void launch_p11b_gemv_split4(
+inline void launch_p11b_gemv_split5(
     const uint8_t* sm, const uint32_t* ex3_w, const uint2* tile_meta3,
     const uint16_t* b3_vals, const uint8_t* lut,
     const int32_t* rowptr, const int32_t* ecol, const float* eval,
     const __half* bias, const __half* x,
-    __half* y0, __half* y1, __half* y2, __half* y3,
-    int total_m, int d0, int d1, int d2, int d3, int cols, int has_esc, cudaStream_t stream) {
-  dim3 grid((d0 + d1 + d2 + d3 + 3) / 4);
+    __half* y0, __half* y1, __half* y2, __half* y3, __half* y4,
+    int total_m, int d0, int d1, int d2, int d3, int d4, int cols, int has_esc, cudaStream_t stream) {
+  dim3 grid((d0 + d1 + d2 + d3 + d4 + 3) / 4);
   dim3 block(128);
   const bool aligned = ((cols & 1023) == 0);
   int m_off = 0;
@@ -2035,16 +2062,17 @@ inline void launch_p11b_gemv_split4(
     __half* y1m = y1 + static_cast<size_t>(m_off) * d1;
     __half* y2m = y2 + static_cast<size_t>(m_off) * d2;
     __half* y3m = y3 + static_cast<size_t>(m_off) * d3;
+    __half* y4m = y4 + static_cast<size_t>(m_off) * d4;
     auto run = [&](auto mb_tag) {
       constexpr int M = decltype(mb_tag)::value;
       if (aligned) {
         k_gemv_p11b_h16_split4<M, true><<<grid, block, 0, stream>>>(
             sm, ex3_w, tile_meta3, b3_vals, lut, rowptr, ecol, eval, bias, xm,
-            y0m, y1m, y2m, y3m, d0, d1, d2, d3, cols, has_esc);
+            y0m, y1m, y2m, y3m, y4m, d0, d1, d2, d3, d4, cols, has_esc);
       } else {
         k_gemv_p11b_h16_split4<M, false><<<grid, block, 0, stream>>>(
             sm, ex3_w, tile_meta3, b3_vals, lut, rowptr, ecol, eval, bias, xm,
-            y0m, y1m, y2m, y3m, d0, d1, d2, d3, cols, has_esc);
+            y0m, y1m, y2m, y3m, y4m, d0, d1, d2, d3, d4, cols, has_esc);
       }
     };
     switch (step) {
@@ -2059,6 +2087,18 @@ inline void launch_p11b_gemv_split4(
     }
     m_off += step;
   }
+}
+
+inline void launch_p11b_gemv_split4(
+    const uint8_t* sm, const uint32_t* ex3_w, const uint2* tile_meta3,
+    const uint16_t* b3_vals, const uint8_t* lut,
+    const int32_t* rowptr, const int32_t* ecol, const float* eval,
+    const __half* bias, const __half* x,
+    __half* y0, __half* y1, __half* y2, __half* y3,
+    int total_m, int d0, int d1, int d2, int d3, int cols, int has_esc, cudaStream_t stream) {
+  launch_p11b_gemv_split5(
+      sm, ex3_w, tile_meta3, b3_vals, lut, rowptr, ecol, eval, bias, x,
+      y0, y1, y2, y3, nullptr, total_m, d0, d1, d2, d3, 0, cols, has_esc, stream);
 }
 
 template <int M_BATCH, bool kAligned1024, bool kRelu2, bool kBeta>

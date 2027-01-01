@@ -83,6 +83,21 @@ crate::onecat_ffi_dispatch! {
         d3: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_gemm_p12_split5(
+        sess: OnecatSession,
+        desc: *const OnecatGemmP12Desc,
+        out0: *mut ::std::os::raw::c_void,
+        out1: *mut ::std::os::raw::c_void,
+        out2: *mut ::std::os::raw::c_void,
+        out3: *mut ::std::os::raw::c_void,
+        out4: *mut ::std::os::raw::c_void,
+        d0: i32,
+        d1: i32,
+        d2: i32,
+        d3: i32,
+        d4: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_gemm_p12_swiglu(
         sess: OnecatSession,
         desc: *const OnecatGemmP12Desc,

@@ -134,12 +134,28 @@ pub(super) fn emit_replicated(
     for d in 0..spec.num_layers {
         for rel_s in LAYER_REP_KEYS {
             let rel = format!("layers.{d}.{rel_s}");
-            emit_rep_fp16_all(
-                writers,
-                &src,
-                &join_pfx(pfx, &rel),
-                &format!("dflash2.{rel}"),
-            )?;
+            let src_k = join_pfx(pfx, &rel);
+            if use_p12
+                && rel_s.ends_with(".kernel_projection.weight")
+                && src.meta(&src_k).is_some_and(|m| {
+                    m.dtype == SourceDtype::Bf16
+                        && m.shape.len() == 2
+                        && m.shape[0] >= 64
+                        && m.shape[1] >= 64
+                        && m.shape[0] % 16 == 0
+                        && m.shape[1] % 16 == 0
+                })
+            {
+                let sh = src.meta(&src_k).context("missing kernel_projection meta")?.shape.clone();
+                let raw = src.read_tensor_vec(&src_k)?;
+                let p = pack_bf16_to_p12(&raw, sh[0], sh[1])?;
+                let dst_pfx = format!("dflash2.layers.{d}.{}", rel_s.trim_end_matches(".weight"));
+                for b in p.into_blobs(&dst_pfx, sh[0], sh[1]) {
+                    emit_rep_raw_all(writers, &b.name, &b.bytes, b.dtype, "row_major", b.shape, 1.0)?;
+                }
+            } else {
+                emit_rep_fp16_all(writers, &src, &src_k, &format!("dflash2.{rel}"))?;
+            }
         }
     }
     let sel_hp = "candidate_selector.hidden_projection.weight";

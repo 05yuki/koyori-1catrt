@@ -28,13 +28,14 @@ impl LinearWeight {
             return Ok(false);
         };
         let k_ok = if m == 1 { (k & 15) == 0 } else { (k & 127) == 0 };
-        let d3_pad = (d3 + 7) & !7;
+        let d3_pad = if d3 > 0 { (d3 + 7) & !7 } else { 0 };
         if !(1..=16).contains(&m)
             || !k_ok
             || d0 <= 0
             || d1 <= 0
-            || d2 <= 0
-            || d3 <= 0
+            || d2 < 0
+            || d3 < 0
+            || (d2 == 0 && d3 > 0)
             || (d0 & 7) != 0
             || (d1 & 7) != 0
             || (d2 & 7) != 0
@@ -484,4 +485,80 @@ impl LinearWeight {
         Ok(true)
     }
 
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_p12_split5(
+        &self,
+        sess: &Session,
+        input: *const c_void,
+        out0: *mut c_void,
+        out1: *mut c_void,
+        out2: *mut c_void,
+        out3: *mut c_void,
+        out4: *mut c_void,
+        d0: i32,
+        d1: i32,
+        d2: i32,
+        d3: i32,
+        d4: i32,
+        m: i32,
+        stream: OnecatStream,
+    ) -> Result<bool> {
+        let Self::P12 {
+            sm,
+            ex,
+            p11b_ex3,
+            p11b_meta,
+            p11b_b3,
+            exp_lut,
+            rowptr,
+            ecol,
+            eval,
+            num_escapes,
+            n,
+            k,
+        } = *self
+        else {
+            return Ok(false);
+        };
+        let k_ok = if m == 1 { (k & 15) == 0 } else { (k & 127) == 0 };
+        let last_pad = if d4 > 0 { (d4 + 7) & !7 } else if d3 > 0 { (d3 + 7) & !7 } else { 0 };
+        let expected_n = if d4 > 0 { d0 + d1 + d2 + d3 + last_pad } else { d0 + d1 + d2 + last_pad };
+        if !(1..=16).contains(&m)
+            || !k_ok
+            || (d0 & 7) != 0
+            || (d1 & 7) != 0
+            || (d2 & 7) != 0
+            || (d4 > 0 && (d3 & 7) != 0)
+            || expected_n != n
+        {
+            return Ok(false);
+        }
+        let desc = OnecatGemmP12Desc {
+            input,
+            sm: sm.as_ptr(),
+            ex: ex.as_ptr(),
+            exp_lut: exp_lut.as_ptr(),
+            rowptr: rowptr.as_ptr(),
+            ecol: ecol.as_ptr(),
+            eval: eval.as_ptr(),
+            bias: std::ptr::null(),
+            output: std::ptr::null_mut(),
+            workspace: std::ptr::null_mut(),
+            workspace_bytes: 0,
+            m,
+            n,
+            k,
+            num_escapes,
+            dp_slot0: [std::ptr::null_mut(); 3],
+            dp_slot1: [std::ptr::null_mut(); 3],
+            dp_push_gen: std::ptr::null(),
+            dp_world_size: 0,
+            p11b_ex3: p11b_ex3.as_ptr(),
+            p11b_meta: p11b_meta.as_ptr(),
+            p11b_b3: p11b_b3.as_ptr(),
+        };
+        ops_linear::gemm_p12_split5(sess, &desc, out0, out1, out2, out3, out4, d0, d1, d2, d3, d4, stream)?;
+        Ok(true)
+    }
 }

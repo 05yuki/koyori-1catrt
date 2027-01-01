@@ -552,9 +552,6 @@ pub struct P11BEx {
 }
 
 #[inline]
-pub fn p11b_pack_enabled() -> bool {
-    std::env::var("ONECAT_PACK_P11B").map(|v| v != "0").unwrap_or(true)
-}
 
 pub fn convert_p12_ex_to_p11b(ex: &[u8], exp_lut: &[u8; 16], rows: usize, cols: usize) -> P11BEx {
     debug_assert_eq!(cols & 15, 0);
@@ -771,45 +768,37 @@ pub fn pack_bf16_sharded_blobs(
         packed.push(pack_bf16_to_p12(buf, rows, cols)?);
     }
     let max_esc = packed.iter().map(|x| x.ecol.len()).max().unwrap_or(0);
-    let p11b_per_rank: Option<Vec<P11BEx>> = Some(
-        packed.iter().map(|x| convert_p12_ex_to_p11b(&x.ex, &x.exp_lut, rows, cols)).collect()
-    );
-    let (mut sm_r, mut ex_r, mut lut_r) = (Vec::with_capacity(tp), Vec::with_capacity(tp), Vec::with_capacity(tp));
+    let p11v: Vec<P11BEx> = packed
+        .iter()
+        .map(|x| convert_p12_ex_to_p11b(&x.ex, &x.exp_lut, rows, cols))
+        .collect();
+    let (mut sm_r, mut lut_r) = (Vec::with_capacity(tp), Vec::with_capacity(tp));
     let (mut rp_r, mut ec_r, mut ev_r) = (Vec::with_capacity(tp), Vec::with_capacity(tp), Vec::with_capacity(tp));
     for (rk, x) in packed.into_iter().enumerate() {
         sm_r.push(x.sm);
-        if let Some(ref p11v) = p11b_per_rank {
-            lut_r.push(p11v[rk].exp_lut.to_vec());
-        } else {
-            ex_r.push(x.ex);
-            lut_r.push(x.exp_lut.to_vec());
-        }
+        lut_r.push(p11v[rk].exp_lut.to_vec());
         if max_esc > 0 {
             rp_r.push(i32_le_bytes(&x.rowptr, 0));
             ec_r.push(i32_le_bytes(&x.ecol, max_esc));
             ev_r.push(f32_le_bytes(&x.eval, max_esc));
         }
     }
+    let n_tiles = p11v[0].n_tiles;
+    let n_pairs = p11v[0].n_pairs;
+    let max_b3_bytes = p11v.iter().map(|p| p.b3.len()).max().unwrap_or(2);
+    let (mut ex3_r, mut meta_r, mut b3_r) = (Vec::with_capacity(tp), Vec::with_capacity(tp), Vec::with_capacity(tp));
+    for mut p in p11v {
+        p.b3.resize(max_b3_bytes, 0);
+        ex3_r.push(p.ex3);
+        meta_r.push(p.meta);
+        b3_r.push(p.b3);
+    }
     let mut out = vec![
         P12ShardedBlob { name: format!("{dst_prefix}.p12_sm"), dtype: "uint8", shape: vec![rows as i64, cols as i64], per_rank: sm_r },
+        P12ShardedBlob { name: format!("{dst_prefix}.p11b_ex3"), dtype: "uint8", shape: vec![rows as i64, (n_pairs * 96 * 4) as i64], per_rank: ex3_r },
+        P12ShardedBlob { name: format!("{dst_prefix}.p11b_meta"), dtype: "uint8", shape: vec![rows as i64, (n_tiles * 8) as i64], per_rank: meta_r },
+        P12ShardedBlob { name: format!("{dst_prefix}.p11b_b3"), dtype: "uint8", shape: vec![max_b3_bytes as i64], per_rank: b3_r },
     ];
-    if let Some(p11v) = p11b_per_rank {
-        let n_tiles = p11v[0].n_tiles;
-        let n_pairs = p11v[0].n_pairs;
-        let max_b3_bytes = p11v.iter().map(|p| p.b3.len()).max().unwrap_or(2);
-        let (mut ex3_r, mut meta_r, mut b3_r) = (Vec::with_capacity(tp), Vec::with_capacity(tp), Vec::with_capacity(tp));
-        for mut p in p11v {
-            p.b3.resize(max_b3_bytes, 0);
-            ex3_r.push(p.ex3);
-            meta_r.push(p.meta);
-            b3_r.push(p.b3);
-        }
-        out.push(P12ShardedBlob { name: format!("{dst_prefix}.p11b_ex3"), dtype: "uint8", shape: vec![rows as i64, (n_pairs * 96 * 4) as i64], per_rank: ex3_r });
-        out.push(P12ShardedBlob { name: format!("{dst_prefix}.p11b_meta"), dtype: "uint8", shape: vec![rows as i64, (n_tiles * 8) as i64], per_rank: meta_r });
-        out.push(P12ShardedBlob { name: format!("{dst_prefix}.p11b_b3"), dtype: "uint8", shape: vec![max_b3_bytes as i64], per_rank: b3_r });
-    } else {
-        out.push(P12ShardedBlob { name: format!("{dst_prefix}.p12_ex"), dtype: "uint8", shape: vec![rows as i64, (cols / 2) as i64], per_rank: ex_r });
-    }
     out.push(P12ShardedBlob { name: format!("{dst_prefix}.p12_lut"), dtype: "uint8", shape: vec![16], per_rank: lut_r });
     if max_esc > 0 {
         out.push(P12ShardedBlob { name: format!("{dst_prefix}.p12_rowptr"), dtype: "int32", shape: vec![(rows + 1) as i64], per_rank: rp_r });

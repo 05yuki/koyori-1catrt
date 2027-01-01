@@ -2171,16 +2171,18 @@ index dcda6bd459..75e3d37c0b 100644
          if use_graph {
              graph_cache.launch(MTP_VERIFY_GRAPH_BASE + eff_b as u64, stream)?;
 diff --git a/crates/onecat-models/src/gemma4/layers.rs b/crates/onecat-models/src/gemma4/layers.rs
-index e2dfb97fdb..c5f17c1726 100644
+index e2dfb97fdb..12b4c8dfb2 100644
 --- a/crates/onecat-models/src/gemma4/layers.rs
 +++ b/crates/onecat-models/src/gemma4/layers.rs
-@@ -18,14 +18,15 @@ use onecat_ops::ssm as ops_ssm;
+@@ -18,14 +18,16 @@ use onecat_ops::ssm as ops_ssm;
  use onecat_ops::tensor as ops_tensor;
  use onecat_ops::vision as ops_vision;
  use onecat_ops::{
 -    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatPagedAttnDesc,
+-    OnecatQkNormRopeKvDesc, OnecatRmsNormDesc, OnecatSliceCopyDesc, OnecatStream, Session,
 +    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, DirectPushMailbox, OnecatCommSandwichNormDesc, OnecatDtype, OnecatPagedAttnDesc,
-     OnecatQkNormRopeKvDesc, OnecatRmsNormDesc, OnecatSliceCopyDesc, OnecatStream, Session,
++    OnecatQkNormRopeKvDesc, OnecatRmsNormDesc, OnecatSliceCopyDesc, OnecatSplit4WayDesc,
++    OnecatStream, Session,
  };
  
  use crate::blocks::{DenseMlpWeights, KvLayerStorage, require_comm};
@@ -2192,7 +2194,7 @@ index e2dfb97fdb..c5f17c1726 100644
  
  impl Gemma4Rank {
      /// Multiplies `[num_tokens, cols]` FP16 tensor in-place by scalar `alpha` on GPU
-@@ -152,7 +153,15 @@ impl Gemma4Rank {
+@@ -152,7 +154,15 @@ impl Gemma4Rank {
          let r_in = DevicePtr::from_buf(&self.bufs.d_residual);
          let r_out = DeviceMutPtr::from_buf(&self.bufs.d_residual);
  
@@ -2209,7 +2211,7 @@ index e2dfb97fdb..c5f17c1726 100644
          self.rms_norm(
              r_in,
              layer.input_layernorm,
-@@ -161,8 +170,9 @@ impl Gemma4Rank {
+@@ -161,8 +171,9 @@ impl Gemma4Rank {
              self.hidden_size,
              stream,
          )?;
@@ -2220,7 +2222,7 @@ index e2dfb97fdb..c5f17c1726 100644
              layer,
              num_seqs,
              num_tokens,
-@@ -173,30 +183,60 @@ impl Gemma4Rank {
+@@ -173,30 +184,60 @@ impl Gemma4Rank {
              ws_bytes,
              stream,
          )?;
@@ -2301,7 +2303,7 @@ index e2dfb97fdb..c5f17c1726 100644
              &layer.mlp,
              layer.mlp_inter_local,
              h_in,
-@@ -206,7 +246,35 @@ impl Gemma4Rank {
+@@ -206,7 +247,35 @@ impl Gemma4Rank {
              ws_bytes,
              stream,
          )?;
@@ -2338,7 +2340,7 @@ index e2dfb97fdb..c5f17c1726 100644
  
          // 3. Optional parallel MoE branch (`26B-A4B`, E=128, K=8) summed with dense MLP branch.
          if let Some(ref moe) = layer.moe {
-@@ -232,16 +300,18 @@ impl Gemma4Rank {
+@@ -232,16 +301,18 @@ impl Gemma4Rank {
              ops_norm::add_fp16(ba_in, bb_in, ba_out, numel_h, stream)?;
          }
  
@@ -2367,7 +2369,7 @@ index e2dfb97fdb..c5f17c1726 100644
  
          // 5. Optional Per-Layer Embedding (PLE) residual gate (`E2B` / `E4B`).
          if let (Some(ple_g), Some(ple_l)) = (&self.ple_global, &layer.ple) {
-@@ -266,9 +336,10 @@ impl Gemma4Rank {
+@@ -266,9 +337,10 @@ impl Gemma4Rank {
      }
  
      #[allow(clippy::too_many_arguments)]
@@ -2379,7 +2381,7 @@ index e2dfb97fdb..c5f17c1726 100644
          layer: &Gemma4LayerWeights,
          num_seqs: i32,
          num_tokens: i32,
-@@ -278,7 +349,7 @@ impl Gemma4Rank {
+@@ -278,7 +350,7 @@ impl Gemma4Rank {
          ws_ptr: DeviceMutPtr,
          ws_bytes: usize,
          stream: OnecatStream,
@@ -2388,7 +2390,140 @@ index e2dfb97fdb..c5f17c1726 100644
          let lp = layer.plan;
          let kv_arena = self.bufs.kv_arena(lp.kind)?;
          let kv = kv_arena.layer(lp.kv_arena_slot_idx);
-@@ -376,15 +447,21 @@ impl Gemma4Rank {
+@@ -287,6 +359,132 @@ impl Gemma4Rank {
+         let x = self.bufs.d_hidden.as_ptr();
+ 
+         match &layer.attn {
++            Gemma4AttnProj::FusedQkv {
++                qkv_proj,
++                q_dim,
++                kv_dim,
++            } => {
++                if !qkv_proj.forward_p12_split4(
++                    sess,
++                    x,
++                    self.bufs.d_q.as_mut_ptr(),
++                    self.bufs.d_k.as_mut_ptr(),
++                    self.bufs.d_v.as_mut_ptr(),
++                    ptr::null_mut(),
++                    *q_dim,
++                    *kv_dim,
++                    *kv_dim,
++                    0,
++                    num_tokens,
++                    stream,
++                )? {
++                    let total_cols = (*q_dim + 2 * *kv_dim) as usize;
++                    let out_bytes = ((num_tokens as usize) * total_cols * 2 + 255) & !255;
++                    anyhow::ensure!(
++                        out_bytes < ws_bytes,
++                        "gemma4 qkv_proj prefill scratch overflow: need {out_bytes}B, ws={ws_bytes}B"
++                    );
++                    let sub_ws = unsafe {
++                        (ws_ptr.as_mut_ptr() as *mut u8).add(out_bytes) as *mut std::ffi::c_void
++                    };
++                    qkv_proj.forward(
++                        sess,
++                        x,
++                        ws_ptr.as_mut_ptr(),
++                        num_tokens,
++                        sub_ws,
++                        ws_bytes - out_bytes,
++                        stream,
++                    )?;
++                    ops_tensor::split_4way_fp16(
++                        &OnecatSplit4WayDesc {
++                            src: ws_ptr.as_ptr(),
++                            out0: self.bufs.d_q.as_mut_ptr(),
++                            out1: self.bufs.d_k.as_mut_ptr(),
++                            out2: self.bufs.d_v.as_mut_ptr(),
++                            out3: ptr::null_mut(),
++                            num_tokens,
++                            d0: *q_dim,
++                            d1: *kv_dim,
++                            d2: *kv_dim,
++                            d3: 0,
++                        },
++                        stream,
++                    )?;
++                }
++                self.rms_norm(
++                    DevicePtr::from_buf(&self.bufs.d_v),
++                    ones,
++                    DeviceMutPtr::from_buf(&self.bufs.d_v),
++                    num_tokens * lp.local_kv_heads,
++                    lp.head_dim,
++                    stream,
++                )?;
++                self.run_qk_norm_rope_kv_write(layer, cos_sin, kv, num_tokens, false, stream)?;
++            }
++            Gemma4AttnProj::FusedQk {
++                qk_proj,
++                q_dim,
++                kv_dim,
++            } => {
++                if !qk_proj.forward_p12_split4(
++                    sess,
++                    x,
++                    self.bufs.d_q.as_mut_ptr(),
++                    self.bufs.d_k.as_mut_ptr(),
++                    ptr::null_mut(),
++                    ptr::null_mut(),
++                    *q_dim,
++                    *kv_dim,
++                    0,
++                    0,
++                    num_tokens,
++                    stream,
++                )? {
++                    let total_cols = (*q_dim + *kv_dim) as usize;
++                    let out_bytes = ((num_tokens as usize) * total_cols * 2 + 255) & !255;
++                    anyhow::ensure!(
++                        out_bytes < ws_bytes,
++                        "gemma4 qk_proj prefill scratch overflow: need {out_bytes}B, ws={ws_bytes}B"
++                    );
++                    let sub_ws = unsafe {
++                        (ws_ptr.as_mut_ptr() as *mut u8).add(out_bytes) as *mut std::ffi::c_void
++                    };
++                    qk_proj.forward(
++                        sess,
++                        x,
++                        ws_ptr.as_mut_ptr(),
++                        num_tokens,
++                        sub_ws,
++                        ws_bytes - out_bytes,
++                        stream,
++                    )?;
++                    ops_tensor::split_4way_fp16(
++                        &OnecatSplit4WayDesc {
++                            src: ws_ptr.as_ptr(),
++                            out0: self.bufs.d_q.as_mut_ptr(),
++                            out1: self.bufs.d_k.as_mut_ptr(),
++                            out2: ptr::null_mut(),
++                            out3: ptr::null_mut(),
++                            num_tokens,
++                            d0: *q_dim,
++                            d1: *kv_dim,
++                            d2: 0,
++                            d3: 0,
++                        },
++                        stream,
++                    )?;
++                }
++                self.rms_norm(
++                    DevicePtr::from_buf(&self.bufs.d_k),
++                    ones,
++                    DeviceMutPtr::from_buf(&self.bufs.d_v),
++                    num_tokens * lp.local_kv_heads,
++                    lp.head_dim,
++                    stream,
++                )?;
++                self.run_qk_norm_rope_kv_write(layer, cos_sin, kv, num_tokens, false, stream)?;
++            }
+             Gemma4AttnProj::FullQkv {
+                 q_proj,
+                 k_proj,
+@@ -376,15 +574,21 @@ impl Gemma4Rank {
          }
  
          // Gemma 4 softmax_scale is ALWAYS 1.0 (Q/K learnable RMSNorms handle scale!).
@@ -2414,7 +2549,7 @@ index e2dfb97fdb..c5f17c1726 100644
                  seq_lens: self.step_io.d_seq_lens.as_ptr() as *const i32,
                  query_start_loc: self.step_io.d_query_start_loc.as_ptr() as *const i32,
                  output: self.bufs.d_attn_out.as_mut_ptr(),
-@@ -403,9 +480,32 @@ impl Gemma4Rank {
+@@ -403,9 +607,32 @@ impl Gemma4Rank {
                  softmax_scale: 1.0,
                  kv_codec: kv_arena.kv_codec,
                  is_causal: true,
@@ -2450,7 +2585,7 @@ index e2dfb97fdb..c5f17c1726 100644
          layer.o_proj.forward(
              sess,
              self.bufs.d_attn_out.as_ptr(),
-@@ -414,7 +514,8 @@ impl Gemma4Rank {
+@@ -414,7 +641,8 @@ impl Gemma4Rank {
              ws_ptr.as_mut_ptr(),
              ws_bytes,
              stream,
@@ -2460,7 +2595,7 @@ index e2dfb97fdb..c5f17c1726 100644
      }
  
      fn run_qk_norm_rope_kv_write(
-@@ -451,6 +552,12 @@ impl Gemma4Rank {
+@@ -451,6 +679,12 @@ impl Gemma4Rank {
                  positions: self.step_io.d_positions.as_ptr() as *const i32,
                  slot_mapping: if q_only {
                      ptr::null()
@@ -2473,7 +2608,7 @@ index e2dfb97fdb..c5f17c1726 100644
                  } else {
                      self.step_io.d_slot_mapping.as_ptr() as *const i32
                  },
-@@ -502,28 +609,57 @@ impl Gemma4Rank {
+@@ -502,28 +736,57 @@ impl Gemma4Rank {
          ws_bytes: usize,
          stream: OnecatStream,
      ) -> Result<()> {
@@ -2543,7 +2678,7 @@ index e2dfb97fdb..c5f17c1726 100644
                  down_proj
              }
              DenseMlpWeights::Separate {
-@@ -568,6 +704,20 @@ impl Gemma4Rank {
+@@ -568,6 +831,20 @@ impl Gemma4Rank {
                  down_proj
              }
          };
@@ -2564,7 +2699,7 @@ index e2dfb97fdb..c5f17c1726 100644
          down.forward(
              sess,
              self.bufs.d_mlp_mid.as_ptr(),
-@@ -576,7 +726,8 @@ impl Gemma4Rank {
+@@ -576,7 +853,8 @@ impl Gemma4Rank {
              ws_ptr.as_mut_ptr(),
              ws_bytes,
              stream,
@@ -3741,10 +3876,44 @@ index d07b38916e..70579b5738 100644
  
      fn warmup_comm(
 diff --git a/crates/onecat-models/src/gemma4/types.rs b/crates/onecat-models/src/gemma4/types.rs
-index 2c99744552..c1b5a22a5c 100644
+index 2c99744552..ab38b938a7 100644
 --- a/crates/onecat-models/src/gemma4/types.rs
 +++ b/crates/onecat-models/src/gemma4/types.rs
-@@ -193,6 +193,11 @@ impl Gemma4Meta {
+@@ -166,10 +166,15 @@ impl Gemma4Meta {
+             } else {
+                 layer_types.push(Gemma4AttnKind::Sliding);
+             }
+-            let has_k =
+-                LinearWeight::resolve_opt(arena, &format!("layers.{i}.self_attn.k_proj")).is_some();
+-            let has_v =
+-                LinearWeight::resolve_opt(arena, &format!("layers.{i}.self_attn.v_proj")).is_some();
++            let has_qkv =
++                LinearWeight::resolve_opt(arena, &format!("layers.{i}.self_attn.qkv_proj")).is_some();
++            let has_qk =
++                LinearWeight::resolve_opt(arena, &format!("layers.{i}.self_attn.qk_proj")).is_some();
++            let has_k = has_qkv
++                || has_qk
++                || LinearWeight::resolve_opt(arena, &format!("layers.{i}.self_attn.k_proj")).is_some();
++            let has_v = has_qkv
++                || LinearWeight::resolve_opt(arena, &format!("layers.{i}.self_attn.v_proj")).is_some();
+             if !has_k {
+                 shared_count += 1;
+             } else if is_full && !has_v {
+@@ -179,6 +184,13 @@ impl Gemma4Meta {
+                 {
+                     let local_kv = (kw.out_features() as usize / hd_i.max(1)).max(1);
+                     global_kv = (local_kv * tp_size).min(cfg.num_attention_heads);
++                } else if let Some(qkw) =
++                    LinearWeight::resolve_opt(arena, &format!("layers.{i}.self_attn.qk_proj"))
++                {
++                    let q_dim = local_q * hd_i;
++                    let k_dim = (qkw.out_features() as usize).saturating_sub(q_dim);
++                    let local_kv = (k_dim / hd_i.max(1)).max(1);
++                    global_kv = (local_kv * tp_size).min(cfg.num_attention_heads);
+                 }
+             }
+         }
+@@ -193,6 +205,11 @@ impl Gemma4Meta {
              .or_else(|| arena.get_opt("layers.0.moe.experts.w2.qweight"))
              .or_else(|| arena.get_opt("layers.0.moe.experts.w2.weight_packed"))
              .and_then(|(m, _)| m.shape.get(2).copied())
@@ -3756,7 +3925,26 @@ index 2c99744552..c1b5a22a5c 100644
              .map(|d| (d as usize) * tp_size)
              .unwrap_or(0);
          let ple_dim = arena
-@@ -423,6 +428,20 @@ pub(super) enum Gemma4AttnProj {
+@@ -406,6 +423,18 @@ pub fn build_proportional_rope_table_fp32(
+ 
+ /// Attention projections bound for one Gemma 4 layer.
+ pub(super) enum Gemma4AttnProj {
++    /// Non-shared layer with 1-tensor fused `[Q, K, V]` p11b projection.
++    FusedQkv {
++        qkv_proj: LinearWeight,
++        q_dim: i32,
++        kv_dim: i32,
++    },
++    /// Non-shared `attention_k_eq_v = true` layer with 1-tensor fused `[Q, K]` p11b projection.
++    FusedQk {
++        qk_proj: LinearWeight,
++        q_dim: i32,
++        kv_dim: i32,
++    },
+     /// Non-shared layer with full Q, K, and separate V projections.
+     FullQkv {
+         q_proj: LinearWeight,
+@@ -423,6 +452,20 @@ pub(super) enum Gemma4AttnProj {
  
  /// Polymorphic MoE expert storage bound into `WeightArena` for `26B-A4B`.
  pub(super) enum Gemma4MoeExperts {
@@ -3777,7 +3965,7 @@ index 2c99744552..c1b5a22a5c 100644
      Fp16 {
          w13: DevicePtr,
          w2: DevicePtr,
-@@ -588,6 +607,7 @@ pub(super) struct Gemma4MtpWeights {
+@@ -588,6 +631,7 @@ pub(super) struct Gemma4MtpWeights {
      pub(super) pre_projection: DevicePtr,
      pub(super) post_projection: DevicePtr,
      pub(super) final_norm: DevicePtr,
@@ -3786,7 +3974,7 @@ index 2c99744552..c1b5a22a5c 100644
  }
  
 diff --git a/crates/onecat-models/src/gemma4/weights.rs b/crates/onecat-models/src/gemma4/weights.rs
-index 1f7c82492f..32d4e4936f 100644
+index 1f7c82492f..a67a63b4f9 100644
 --- a/crates/onecat-models/src/gemma4/weights.rs
 +++ b/crates/onecat-models/src/gemma4/weights.rs
 @@ -26,6 +26,7 @@ use super::types::{
@@ -3845,7 +4033,28 @@ index 1f7c82492f..32d4e4936f 100644
      let (lm_head, lm_head_vocab_local, lm_head_vocab_offset, lm_head_sharded) =
          resolve_linear_lm_head(
              arena,
-@@ -180,6 +205,7 @@ pub(super) fn resolve_gemma4_weights(
+@@ -104,10 +129,19 @@ pub(super) fn resolve_gemma4_weights(
+         };
+ 
+         let attn_p = layer_prefixes(i, "self_attn");
+-        let (q_proj, _) = resolve_linear(arena, &attn_p, "q_proj")?;
+         let attn = if layer_plan.is_kv_shared {
++            let (q_proj, _) = resolve_linear(arena, &attn_p, "q_proj")?;
+             Gemma4AttnProj::QOnly { q_proj }
++        } else if let Some((qkv_proj, _)) = resolve_linear_opt(arena, &attn_p, "qkv_proj") {
++            let kv_dim = layer_plan.local_kv_heads * layer_plan.head_dim;
++            let q_dim = qkv_proj.out_features() - 2 * kv_dim;
++            Gemma4AttnProj::FusedQkv { qkv_proj, q_dim, kv_dim }
++        } else if let Some((qk_proj, _)) = resolve_linear_opt(arena, &attn_p, "qk_proj") {
++            let kv_dim = layer_plan.local_kv_heads * layer_plan.head_dim;
++            let q_dim = qk_proj.out_features() - kv_dim;
++            Gemma4AttnProj::FusedQk { qk_proj, q_dim, kv_dim }
+         } else {
++            let (q_proj, _) = resolve_linear(arena, &attn_p, "q_proj")?;
+             let (k_proj, _) = resolve_linear(arena, &attn_p, "k_proj")?;
+             if let Some((v_proj, _)) = resolve_linear_opt(arena, &attn_p, "v_proj") {
+                 Gemma4AttnProj::FullQkv {
+@@ -180,6 +214,7 @@ pub(super) fn resolve_gemma4_weights(
      Ok(ResolvedGemma4Weights {
          meta,
          schedule,
@@ -3853,7 +4062,7 @@ index 1f7c82492f..32d4e4936f 100644
          embed_tokens,
          lm_head,
          lm_head_vocab_local,
-@@ -297,6 +323,41 @@ fn resolve_moe_layer(arena: &WeightArena, i: usize, meta: &Gemma4Meta) -> Result
+@@ -297,6 +332,41 @@ fn resolve_moe_layer(arena: &WeightArena, i: usize, meta: &Gemma4Meta) -> Result
  }
  
  fn resolve_moe_experts(arena: &WeightArena, base: &str) -> Result<(Gemma4MoeExperts, i32)> {
@@ -3895,7 +4104,7 @@ index 1f7c82492f..32d4e4936f 100644
      // 1. WNA16 MoE (`w13.qweight` + `w13.scales`)
      if let Some((m13, p13)) = arena.get_opt(&format!("{base}.w13.qweight")) {
          if m13.shape.len() != 3 {
-@@ -538,11 +599,15 @@ fn resolve_mtp_weights(
+@@ -538,11 +608,15 @@ fn resolve_mtp_weights(
      if layers.is_empty() {
          return Ok(None);
      }
@@ -3938,7 +4147,7 @@ index be77436e06..f0d972b44d 100644
      fn usable_gdn_slots(&self) -> usize;
  
 diff --git a/crates/onecat-models/src/linear_weight.rs b/crates/onecat-models/src/linear_weight.rs
-index 55bf4a454f..203e4d11b4 100644
+index 55bf4a454f..94ada78b3a 100644
 --- a/crates/onecat-models/src/linear_weight.rs
 +++ b/crates/onecat-models/src/linear_weight.rs
 @@ -8,7 +8,7 @@ use std::ptr;
@@ -3978,7 +4187,7 @@ index 55bf4a454f..203e4d11b4 100644
              || arena.has(&format!("{prefix}.weight_packed"))
              || arena.has(&format!("{prefix}.weight"))
          {
-@@ -77,6 +92,58 @@ impl LinearWeight {
+@@ -77,6 +92,48 @@ impl LinearWeight {
      }
  
      pub fn resolve(arena: &WeightArena, prefix: &str) -> Result<Self> {
@@ -3989,25 +4198,15 @@ index 55bf4a454f..203e4d11b4 100644
 +            }
 +            let n = sm_meta.shape[0] as i32;
 +            let k = sm_meta.shape[1] as i32;
-+            let (ex_dp, p11b_ex3_dp, p11b_meta_dp, p11b_b3_dp) =
-+                if let Some((_, ex3_ptr)) = arena.get_opt(&format!("{prefix}.p11b_ex3")) {
-+                    let (_, meta_ptr) = arena.get(&format!("{prefix}.p11b_meta"))?;
-+                    let (_, b3_ptr) = arena.get(&format!("{prefix}.p11b_b3"))?;
-+                    (
-+                        DevicePtr::null(),
-+                        DevicePtr::from_raw(ex3_ptr),
-+                        DevicePtr::from_raw(meta_ptr),
-+                        DevicePtr::from_raw(b3_ptr),
-+                    )
-+                } else {
-+                    let (_, ex_ptr) = arena.get(&format!("{prefix}.p12_ex"))?;
-+                    (
-+                        DevicePtr::from_raw(ex_ptr),
-+                        DevicePtr::null(),
-+                        DevicePtr::null(),
-+                        DevicePtr::null(),
-+                    )
-+                };
++            let (_, ex3_ptr) = arena.get(&format!("{prefix}.p11b_ex3"))?;
++            let (_, meta_ptr) = arena.get(&format!("{prefix}.p11b_meta"))?;
++            let (_, b3_ptr) = arena.get(&format!("{prefix}.p11b_b3"))?;
++            let (ex_dp, p11b_ex3_dp, p11b_meta_dp, p11b_b3_dp) = (
++                DevicePtr::null(),
++                DevicePtr::from_raw(ex3_ptr),
++                DevicePtr::from_raw(meta_ptr),
++                DevicePtr::from_raw(b3_ptr),
++            );
 +            let (_, lut_ptr) = arena.get(&format!("{prefix}.p12_lut"))?;
 +            let (rp_ptr, ec_ptr, ev_ptr, num_escapes) =
 +                if let Some((_, rp)) = arena.get_opt(&format!("{prefix}.p12_rowptr")) {
@@ -4037,7 +4236,7 @@ index 55bf4a454f..203e4d11b4 100644
          let qweight_name = format!("{prefix}.qweight");
          if let Some((q_meta, q_ptr)) = arena.get_opt(&qweight_name) {
              if q_meta.shape.len() != 2 {
-@@ -221,7 +288,8 @@ impl LinearWeight {
+@@ -221,7 +278,8 @@ impl LinearWeight {
              | Self::Nvfp4 { n, .. }
              | Self::Fp8 { n, .. }
              | Self::Wna16 { n, .. }
@@ -4047,7 +4246,7 @@ index 55bf4a454f..203e4d11b4 100644
          }
      }
  
-@@ -233,7 +301,8 @@ impl LinearWeight {
+@@ -233,7 +291,8 @@ impl LinearWeight {
              | Self::Nvfp4 { k, .. }
              | Self::Fp8 { k, .. }
              | Self::Wna16 { k, .. }
@@ -4057,7 +4256,7 @@ index 55bf4a454f..203e4d11b4 100644
          }
      }
  
-@@ -303,10 +372,16 @@ impl LinearWeight {
+@@ -303,10 +362,16 @@ impl LinearWeight {
          workspace_bytes: usize,
          stream: OnecatStream,
      ) -> Result<bool> {
@@ -4075,7 +4274,7 @@ index 55bf4a454f..203e4d11b4 100644
          };
          if can_fuse {
              self.forward_impl(
-@@ -325,6 +400,7 @@ impl LinearWeight {
+@@ -325,6 +390,7 @@ impl LinearWeight {
          Ok(false)
      }
  
@@ -4083,7 +4282,7 @@ index 55bf4a454f..203e4d11b4 100644
      #[allow(clippy::too_many_arguments)]
      #[inline]
      fn forward_impl(
-@@ -340,6 +416,47 @@ impl LinearWeight {
+@@ -340,6 +406,47 @@ impl LinearWeight {
          stream: OnecatStream,
      ) -> Result<()> {
          match *self {
@@ -5328,6 +5527,119 @@ index 7afb49b9bf..2dc82bf268 100644
      {
          return Ok(None);
      }
+diff --git a/crates/onecat-models/src/muse_glimmer/budget.rs b/crates/onecat-models/src/muse_glimmer/budget.rs
+index 9759f2d380..8691e4a244 100644
+--- a/crates/onecat-models/src/muse_glimmer/budget.rs
++++ b/crates/onecat-models/src/muse_glimmer/budget.rs
+@@ -23,6 +23,7 @@ pub(super) fn budget_shared_kv_blocks(
+     df_in_ring: bool,
+     df_max_batch: usize,
+     max_step_tokens: usize,
++    model_max_pos: usize,
+     swa_fixed_bytes: usize,
+     extra_weight_bytes: usize,
+ ) -> Result<usize> {
+@@ -34,45 +35,74 @@ pub(super) fn budget_shared_kv_blocks(
+         0
+     };
+     let main_per_blk = (num_layers * 2 * (main_data + main_scale)).max(1);
+-    let (df_per_blk, df_scratch) = match df_meta {
++    let df_kv_codec = std::env::var("ONECAT_DFLASH_KV_CODEC")
++        .ok()
++        .and_then(|v| onecat_plan::KvCodecKind::parse_str(&v).ok())
++        .unwrap_or(onecat_plan::KvCodecKind::P12);
++    let (df_per_blk, df_scratch_no_rope, df_rope_per_blk) = match df_meta {
+         Some(dm) => (
+-            dm.kv_bytes_per_block(tp, block_size, plan.kv_codec),
+-            dm.estimate_scratch_vram_bytes(tp, df_max_batch, max_step_tokens)
+-                .saturating_add(dm.rope_table_bytes(plan.max_context.max(4096))),
++            dm.kv_bytes_per_block(tp, block_size, df_kv_codec),
++            if arena.has("dflash2.fc.p12_sm") {
++                dm.estimate_p12_scratch_vram_bytes(tp, df_max_batch, max_step_tokens)
++            } else {
++                dm.estimate_scratch_vram_bytes(tp, df_max_batch, max_step_tokens)
++            },
++            block_size * ((dm.rope_table_bytes(8192).saturating_sub(dm.rope_table_bytes(4096))) / 4096),
+         ),
+-        None => (0, 0),
++        None => (0, 0, 0),
+     };
++    let _ = extra_weight_bytes;
+     let per_blk = main_per_blk + if df_in_ring { 0 } else { df_per_blk };
++    let main_rope_per_tok = head_dim * 4;
++    let rope_per_blk = block_size * main_rope_per_tok + df_rope_per_blk;
++    let step_io_per_blk = 16usize;
+     let free_now = device_query(sess.device_id())
+         .map_or(plan.vram.kv_cache_bytes, |q| q.free_vram_bytes) as usize;
+     let graph_headroom = if df_meta.is_some() && plan.enable_cudagraph {
+-        1024 * 1024 * 1024
+-    } else if plan.enable_cudagraph {
+-        512 * 1024 * 1024
++        464 * 1024 * 1024
+     } else {
+         256 * 1024 * 1024
+     };
+-    let weight_delta = (arena.manifest.arena_bytes as usize)
+-        .saturating_add(extra_weight_bytes)
+-        .saturating_sub(plan.vram.estimated_weights_bytes as usize);
+-    // `plan.vram.kv_cache_bytes` already deducts QPN8/QPN4 LM-head, vision workspace, DFlash2
+-    // scratch/RoPE, and graph headroom inside `plan.vram.activation_workspace_bytes`; avoid
+-    // double-subtracting them here while keeping `live_budget` as the hard physical VRAM guard.
+-    let plan_budget = (plan.vram.kv_cache_bytes as usize)
+-        .saturating_sub(weight_delta)
+-        .saturating_sub(swa_fixed_bytes);
+-    let live_budget = free_now
+-        .saturating_sub(df_scratch)
++    let cpu_kv_tokens = crate::blocks::cpu_kv_fold12::cpu_kv_tokens_from_env();
++    let min_rope_pos = plan.max_context.max(cpu_kv_tokens).max(4096).min(model_max_pos);
++    let min_rope_bytes = min_rope_pos * main_rope_per_tok
++        + df_meta.map_or(0, |dm| dm.rope_table_bytes(min_rope_pos));
++
++    let usable_pre_rope = free_now
++        .saturating_sub(df_scratch_no_rope)
+         .saturating_sub(graph_headroom)
+         .saturating_sub(swa_fixed_bytes);
+-    let usable_bytes = plan_budget.min(live_budget);
+-    // The planner counts blocks of every layer; with the SWA ring a block holds the global
+-    // layers only, so its block count is not a limit here (as for Inkling-2).
+-    let blocks = if swa_fixed_bytes > 0 {
+-        usable_bytes / per_blk
++
++    let blocks = if cpu_kv_tokens > 0 {
++        usable_pre_rope.saturating_sub(min_rope_bytes) / per_blk
++    } else if swa_fixed_bytes > 0 {
++        let cand = (usable_pre_rope / (per_blk + rope_per_blk + step_io_per_blk))
++            .min(model_max_pos / block_size.max(1));
++        if cand * block_size < min_rope_pos {
++            usable_pre_rope.saturating_sub(min_rope_bytes) / (per_blk + step_io_per_blk)
++        } else {
++            cand
++        }
+     } else {
+-        (usable_bytes / per_blk).min(plan.vram.num_kv_blocks.max(1))
++        (usable_pre_rope.saturating_sub(min_rope_bytes) / (per_blk + step_io_per_blk))
++            .min(plan.vram.num_kv_blocks.max(1))
+     };
+-    VramBudget::require_blocks(blocks, 2)?;
++
++    tracing::info!(
++        free_now_mib = free_now / (1024 * 1024),
++        df_scratch_no_rope_mib = df_scratch_no_rope / (1024 * 1024),
++        min_rope_mib = min_rope_bytes / (1024 * 1024),
++        graph_headroom_mib = graph_headroom / (1024 * 1024),
++        swa_fixed_mib = swa_fixed_bytes / (1024 * 1024),
++        usable_pre_rope_mib = usable_pre_rope / (1024 * 1024),
++        blocks,
++        per_blk,
++        rope_per_blk,
++        "muse_glimmer live KV budget"
++    );
++
++    if cpu_kv_tokens == 0 {
++        VramBudget::require_blocks(blocks, 2)?;
++    }
+     Ok(blocks)
+ }
 diff --git a/crates/onecat-models/src/muse_glimmer/dflash2.rs b/crates/onecat-models/src/muse_glimmer/dflash2.rs
 index fb1d232234..61d3762845 100644
 --- a/crates/onecat-models/src/muse_glimmer/dflash2.rs
@@ -6401,6 +6713,139 @@ index 0b71549868..7f7731bfe5 100644
      args.usable_vram_bytes = args.usable_vram_bytes.min(live_cap);
      let res = compute_qwen4_kv_budget(&args);
      let kv_tokens = res.total_kv_blocks.saturating_sub(1) * 16;
+diff --git a/crates/onecat-models/src/qwen4_moe/gdn.rs b/crates/onecat-models/src/qwen4_moe/gdn.rs
+index f95cdfa807..eabb74f161 100644
+--- a/crates/onecat-models/src/qwen4_moe/gdn.rs
++++ b/crates/onecat-models/src/qwen4_moe/gdn.rs
+@@ -7,10 +7,11 @@ use std::ptr;
+ use anyhow::{Result, ensure};
+ use onecat_ops::linear as ops_linear;
+ use onecat_ops::ssm as ops_ssm;
++use onecat_ops::tensor as ops_tensor;
+ use onecat_ops::{
+     DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatGdnSplitDesc, OnecatGdnStepDesc,
+     OnecatGdnVerify3In1Desc, OnecatGemmFp16Desc, OnecatGemmFp16MultiDesc, OnecatGemmInt8Qpn8Desc,
+-    OnecatStream, Session,
++    OnecatSplit4WayDesc, OnecatStream, Session,
+ };
+ 
+ use crate::LinearWeight;
+@@ -58,7 +59,114 @@ impl Qwen4ExecView<'_> {
+         let mut gdn_in_fused = false;
+         let mut ba_is_fused = false;
+ 
+-        if self.allow_m8_decode_proj(max_q_len)
++        if let Some(ref qkvz) = gdn.in_proj_qkvz {
++            let qkv_dim = sh.gdn_pool.qkv_dim_local;
++            let z_dim = sh.gdn_pool.v_dim_local;
++            if !qkvz.forward_p12_split4(
++                sess,
++                attn_in_ptr.as_ptr(),
++                sc.d_qkv.as_mut_ptr(),
++                sc.d_z_or_gate.as_mut_ptr(),
++                ptr::null_mut(),
++                ptr::null_mut(),
++                qkv_dim,
++                z_dim,
++                0,
++                0,
++                num_tokens,
++                stream,
++            )? {
++                let total_cols = (qkv_dim + z_dim) as usize;
++                let out_bytes = ((num_tokens as usize) * total_cols * 2 + 255) & !255;
++                ensure!(
++                    out_bytes < ws_bytes,
++                    "gdn in_proj_qkvz prefill scratch overflow: need {out_bytes}B, ws={ws_bytes}B"
++                );
++                let sub_ws = unsafe {
++                    (ws_ptr.as_mut_ptr() as *mut u8).add(out_bytes) as *mut std::ffi::c_void
++                };
++                qkvz.forward(
++                    sess,
++                    attn_in_ptr.as_ptr(),
++                    ws_ptr.as_mut_ptr(),
++                    num_tokens,
++                    sub_ws,
++                    ws_bytes - out_bytes,
++                    stream,
++                )?;
++                ops_tensor::split_4way_fp16(
++                    &OnecatSplit4WayDesc {
++                        src: ws_ptr.as_ptr(),
++                        out0: sc.d_qkv.as_mut_ptr(),
++                        out1: sc.d_z_or_gate.as_mut_ptr(),
++                        out2: ptr::null_mut(),
++                        out3: ptr::null_mut(),
++                        num_tokens,
++                        d0: qkv_dim,
++                        d1: z_dim,
++                        d2: 0,
++                        d3: 0,
++                    },
++                    stream,
++                )?;
++            }
++            match &gdn.in_proj_ba {
++                Qwen4GdnBa::Fused(ba) => {
++                    linear_forward_fast(
++                        ba,
++                        sess,
++                        attn_in_ptr,
++                        DeviceMutPtr::from_buf(&sc.d_ba_fused),
++                        num_tokens,
++                        1.0,
++                        ws_ptr,
++                        ws_bytes,
++                        stream,
++                    )?;
++                    ba_is_fused = true;
++                    if !use_gdn_verify_3in1 {
++                        ops_ssm::gdn_split_qkvz_ba(
++                            &OnecatGdnSplitDesc {
++                                mixed_ba: sc.d_ba_fused.as_ptr(),
++                                out_b: sc.d_b.as_mut_ptr(),
++                                out_a: sc.d_a.as_mut_ptr(),
++                                num_tokens,
++                                ba_dim: sh.gdn_pool.v_heads_local,
++                                ..Default::default()
++                            },
++                            stream,
++                        )?;
++                    }
++                }
++                Qwen4GdnBa::Separate { in_proj_a, in_proj_b } => {
++                    linear_forward_fast(
++                        in_proj_a,
++                        sess,
++                        attn_in_ptr,
++                        DeviceMutPtr::from_buf(&sc.d_a),
++                        num_tokens,
++                        1.0,
++                        ws_ptr,
++                        ws_bytes,
++                        stream,
++                    )?;
++                    linear_forward_fast(
++                        in_proj_b,
++                        sess,
++                        attn_in_ptr,
++                        DeviceMutPtr::from_buf(&sc.d_b),
++                        num_tokens,
++                        1.0,
++                        ws_ptr,
++                        ws_bytes,
++                        stream,
++                    )?;
++                }
++            }
++            gdn_in_fused = true;
++        }
++
++        if !gdn_in_fused && self.allow_m8_decode_proj(max_q_len)
+             && num_tokens <= 32
+             && let Some(ref pw) = gdn.m8_in_proj
+         {
 diff --git a/crates/onecat-models/src/qwen4_moe/mod.rs b/crates/onecat-models/src/qwen4_moe/mod.rs
 index ff0f86b0ca..65776320a0 100644
 --- a/crates/onecat-models/src/qwen4_moe/mod.rs
@@ -6761,10 +7206,19 @@ index 67c0846eea..438b11a4a5 100644
                  w13_weight,
                  w2_weight,
 diff --git a/crates/onecat-models/src/qwen4_moe/mtp_weights.rs b/crates/onecat-models/src/qwen4_moe/mtp_weights.rs
-index 8603ba6a2f..def5536698 100644
+index 8603ba6a2f..9bd86be2da 100644
 --- a/crates/onecat-models/src/qwen4_moe/mtp_weights.rs
 +++ b/crates/onecat-models/src/qwen4_moe/mtp_weights.rs
-@@ -480,25 +480,49 @@ pub(super) fn init_mtp_state(
+@@ -362,6 +362,8 @@ pub(super) fn init_mtp_state(
+             &format!("{lp}.self_attn"),
+             idx,
+             model_cfg.attn_output_gate,
++            ((model_cfg.num_attention_heads / tp_size) * model_cfg.head_dim) as i32,
++            ((model_cfg.num_key_value_heads / tp_size).max(1) * model_cfg.head_dim) as i32,
+         )?;
+         if idx_dims.is_some() {
+             has_qsa_indexer = true;
+@@ -480,25 +482,49 @@ pub(super) fn init_mtp_state(
      };
  
      // Dedicated MTP PagedKvArena matching target's block_table, DCP sharding & KV codec!
@@ -6828,7 +7282,7 @@ index 8603ba6a2f..def5536698 100644
          }
      }
 diff --git a/crates/onecat-models/src/qwen4_moe/pack.rs b/crates/onecat-models/src/qwen4_moe/pack.rs
-index 1979bc018f..5cde48904f 100644
+index 1979bc018f..78c6e10431 100644
 --- a/crates/onecat-models/src/qwen4_moe/pack.rs
 +++ b/crates/onecat-models/src/qwen4_moe/pack.rs
 @@ -416,7 +416,15 @@ pub(super) fn pack_hc_and_attn_weights(
@@ -6848,6 +7302,26 @@ index 1979bc018f..5cde48904f 100644
      let tight_vram = total_vram_bytes > 0 && total_vram_bytes < 24 * 1024 * 1024 * 1024;
      let live_free_init = onecat_ops::runtime::device_query(sess.device_id())
          .ok()
+@@ -559,7 +567,8 @@ pub(super) fn pack_hc_and_attn_weights(
+         }
+         match &mut layer.attn {
+             Qwen4AttnBlock::Gdn(gdn) => {
+-                if let (
++                if gdn.in_proj_qkvz.is_none()
++                    && let (
+                     LinearWeight::Fp16 {
+                         weight: qw,
+                         n: qn,
+@@ -637,7 +646,8 @@ pub(super) fn pack_hc_and_attn_weights(
+                 }
+             }
+             Qwen4AttnBlock::FullOrQsa(attn) => {
+-                if let (
++                if attn.qkvgi_proj.is_none() && attn.qkvg_proj.is_none()
++                    && let (
+                     LinearWeight::Fp16 {
+                         weight: qw,
+                         n: qn,
 diff --git a/crates/onecat-models/src/qwen4_moe/ple.rs b/crates/onecat-models/src/qwen4_moe/ple.rs
 index 07f2d775f2..7701c3b29e 100644
 --- a/crates/onecat-models/src/qwen4_moe/ple.rs
@@ -7147,6 +7621,187 @@ index 1e3ae1b802..12d3725fb3 100644
          }
      }
  }
+diff --git a/crates/onecat-models/src/qwen4_moe/qsa.rs b/crates/onecat-models/src/qwen4_moe/qsa.rs
+index 5fc21925c4..0483546755 100644
+--- a/crates/onecat-models/src/qwen4_moe/qsa.rs
++++ b/crates/onecat-models/src/qwen4_moe/qsa.rs
+@@ -8,8 +8,9 @@ use anyhow::Result;
+ use onecat_ops::{
+     Comm, DeviceMutPtr, DevicePtr, OnecatGemmFp16MultiDesc, OnecatGemmInt8Qpn8Desc,
+     OnecatPagedAttnDesc, OnecatQsaDenseDecodeDesc, OnecatQsaFusedPrepDesc, OnecatQsaPreIndexDesc,
+-    OnecatQsaScorerDesc, OnecatQsaSparseAttnDesc, OnecatQsaTopkPagesDesc, OnecatStream, Session,
+-    attention as ops_attn, linear as ops_linear, norm_hc as ops_hc,
++    OnecatQsaScorerDesc, OnecatQsaSparseAttnDesc, OnecatQsaTopkPagesDesc, OnecatSplit4WayDesc,
++    OnecatStream, Session, attention as ops_attn, linear as ops_linear, norm_hc as ops_hc,
++    tensor as ops_tensor,
+ };
+ 
+ use crate::LinearWeight;
+@@ -127,7 +128,136 @@ impl Qwen4ExecView<'_> {
+         let mut idx_qk_done = false;
+         let mut qsa_in_fused = false;
+ 
+-        if self.allow_m8_decode_proj(max_q_len)
++        if let Some(ref qkvgi) = attn.qkvgi_proj {
++            let kv_dim_local = sh.local_kv_heads * sh.head_dim;
++            let idx_out = attn.qkvgi_idx_out;
++            if !qkvgi.forward_p12_split5(
++                sess,
++                attn_in_ptr.as_ptr(),
++                sc.d_qkv.as_mut_ptr(),
++                sc.d_z_or_gate.as_mut_ptr(),
++                sc.d_k.as_mut_ptr(),
++                sc.d_v.as_mut_ptr(),
++                sc.d_idx_qk_raw.as_mut_ptr(),
++                q_dim_local,
++                q_dim_local,
++                kv_dim_local,
++                kv_dim_local,
++                idx_out,
++                num_tokens,
++                stream,
++            )? {
++                let total_cols = (2 * q_dim_local + 2 * kv_dim_local + idx_out) as usize;
++                let out_bytes = ((num_tokens as usize) * total_cols * 2 + 255) & !255;
++                let tail_cols = (kv_dim_local + idx_out) as usize;
++                let tail_bytes = ((num_tokens as usize) * tail_cols * 2 + 255) & !255;
++                anyhow::ensure!(
++                    out_bytes + tail_bytes < ws_bytes,
++                    "qkvgi_proj prefill scratch overflow: need {}B, ws={ws_bytes}B",
++                    out_bytes + tail_bytes
++                );
++                let tail_ptr = unsafe {
++                    (ws_ptr.as_mut_ptr() as *mut u8).add(out_bytes) as *mut std::ffi::c_void
++                };
++                let sub_ws = unsafe {
++                    (ws_ptr.as_mut_ptr() as *mut u8).add(out_bytes + tail_bytes) as *mut std::ffi::c_void
++                };
++                qkvgi.forward(
++                    sess,
++                    attn_in_ptr.as_ptr(),
++                    ws_ptr.as_mut_ptr(),
++                    num_tokens,
++                    sub_ws,
++                    ws_bytes - out_bytes - tail_bytes,
++                    stream,
++                )?;
++                ops_tensor::split_4way_fp16(
++                    &OnecatSplit4WayDesc {
++                        src: ws_ptr.as_ptr(),
++                        out0: sc.d_qkv.as_mut_ptr(),
++                        out1: sc.d_z_or_gate.as_mut_ptr(),
++                        out2: sc.d_k.as_mut_ptr(),
++                        out3: tail_ptr,
++                        num_tokens,
++                        d0: q_dim_local,
++                        d1: q_dim_local,
++                        d2: kv_dim_local,
++                        d3: kv_dim_local + idx_out,
++                    },
++                    stream,
++                )?;
++                ops_tensor::split_4way_fp16(
++                    &OnecatSplit4WayDesc {
++                        src: tail_ptr as *const std::ffi::c_void,
++                        out0: sc.d_v.as_mut_ptr(),
++                        out1: sc.d_idx_qk_raw.as_mut_ptr(),
++                        out2: std::ptr::null_mut(),
++                        out3: std::ptr::null_mut(),
++                        num_tokens,
++                        d0: kv_dim_local,
++                        d1: idx_out,
++                        d2: 0,
++                        d3: 0,
++                    },
++                    stream,
++                )?;
++            }
++            qsa_in_fused = true;
++            idx_qk_done = true;
++        } else if let Some(ref qkvg) = attn.qkvg_proj {
++            let kv_dim_local = sh.local_kv_heads * sh.head_dim;
++            if !qkvg.forward_p12_split4(
++                sess,
++                attn_in_ptr.as_ptr(),
++                sc.d_qkv.as_mut_ptr(),
++                sc.d_z_or_gate.as_mut_ptr(),
++                sc.d_k.as_mut_ptr(),
++                sc.d_v.as_mut_ptr(),
++                q_dim_local,
++                q_dim_local,
++                kv_dim_local,
++                kv_dim_local,
++                num_tokens,
++                stream,
++            )? {
++                let total_cols = (2 * q_dim_local + 2 * kv_dim_local) as usize;
++                let out_bytes = ((num_tokens as usize) * total_cols * 2 + 255) & !255;
++                anyhow::ensure!(
++                    out_bytes < ws_bytes,
++                    "qkvg_proj prefill scratch overflow: need {out_bytes}B, ws={ws_bytes}B"
++                );
++                let sub_ws = unsafe {
++                    (ws_ptr.as_mut_ptr() as *mut u8).add(out_bytes) as *mut std::ffi::c_void
++                };
++                qkvg.forward(
++                    sess,
++                    attn_in_ptr.as_ptr(),
++                    ws_ptr.as_mut_ptr(),
++                    num_tokens,
++                    sub_ws,
++                    ws_bytes - out_bytes,
++                    stream,
++                )?;
++                ops_tensor::split_4way_fp16(
++                    &OnecatSplit4WayDesc {
++                        src: ws_ptr.as_ptr(),
++                        out0: sc.d_qkv.as_mut_ptr(),
++                        out1: sc.d_z_or_gate.as_mut_ptr(),
++                        out2: sc.d_k.as_mut_ptr(),
++                        out3: sc.d_v.as_mut_ptr(),
++                        num_tokens,
++                        d0: q_dim_local,
++                        d1: q_dim_local,
++                        d2: kv_dim_local,
++                        d3: kv_dim_local,
++                    },
++                    stream,
++                )?;
++            }
++            qsa_in_fused = true;
++        }
++
++        if !qsa_in_fused && self.allow_m8_decode_proj(max_q_len)
+             && num_tokens <= 32
+             && let Some(ref pw) = attn.m8_in_proj
+         {
+@@ -441,7 +571,7 @@ impl Qwen4ExecView<'_> {
+             let dims = (num_seqs, num_tokens, max_blocks_per_seq);
+             self.tiered_resolve_attn_bt(li, sparse, ptrs, dims, (pin_w, tiered_on), stream)
+         };
+-        let gate_ptr = if attn.q_gate_proj.is_some() {
++        let gate_ptr = if attn.has_q_gate() {
+             DevicePtr::from_buf(&sc.d_z_or_gate)
+         } else {
+             DevicePtr::null()
+@@ -749,7 +879,7 @@ impl Qwen4ExecView<'_> {
+                 kv_codec: sh.kv_arena.kv_codec,
+                 is_causal: true,
+             };
+-            if attn.q_gate_proj.is_some() {
++            if attn.has_q_gate() {
+                 ops_attn::paged_attention_gated_fp16(sess, &pa_desc, gate_ptr, stream)?;
+                 gate_fused = true;
+             } else {
+@@ -757,7 +887,7 @@ impl Qwen4ExecView<'_> {
+             }
+         }
+ 
+-        if attn.q_gate_proj.is_some() && !gate_fused {
++        if attn.has_q_gate() && !gate_fused {
+             ops_hc::sigmoid_mul_fp16(
+                 DevicePtr::from_buf(&sc.d_attn_out),
+                 DevicePtr::from_buf(&sc.d_z_or_gate),
 diff --git a/crates/onecat-models/src/qwen4_moe/runner.rs b/crates/onecat-models/src/qwen4_moe/runner.rs
 index 1654bd1353..762db7a4a5 100644
 --- a/crates/onecat-models/src/qwen4_moe/runner.rs
@@ -7192,7 +7847,7 @@ index 2c090d4606..992e429f73 100644
  
  /// Returns `true` when `run_skinny_*_single_pass` is eligible: strictly on Main Path decode /
 diff --git a/crates/onecat-models/src/qwen4_moe/types.rs b/crates/onecat-models/src/qwen4_moe/types.rs
-index 8f96ab648b..ca57c9aad5 100644
+index 8f96ab648b..7b5f0062ff 100644
 --- a/crates/onecat-models/src/qwen4_moe/types.rs
 +++ b/crates/onecat-models/src/qwen4_moe/types.rs
 @@ -53,6 +53,10 @@ pub(super) struct PleTable {
@@ -7228,11 +7883,130 @@ index 8f96ab648b..ca57c9aad5 100644
      /// Unquantized dense FP16 / BF16 experts (`[E, 2*I, H]`, `[E, H, I]`).
      Dense {
          w13_weight: DevicePtr,
+@@ -249,6 +268,7 @@ pub(super) enum Qwen4GdnBa {
+ }
+ 
+ pub(super) struct Qwen4GdnWeights {
++    pub(super) in_proj_qkvz: Option<LinearWeight>,
+     pub(super) in_proj_qkv: LinearWeight,
+     pub(super) in_proj_z: LinearWeight,
+     pub(super) in_proj_ba: Qwen4GdnBa,
+@@ -268,6 +288,9 @@ pub(super) struct Qwen4GdnWeights {
+ }
+ 
+ pub(super) struct Qwen4AttnWeights {
++    pub(super) qkvgi_proj: Option<LinearWeight>,
++    pub(super) qkvgi_idx_out: i32,
++    pub(super) qkvg_proj: Option<LinearWeight>,
+     pub(super) q_proj: LinearWeight,
+     pub(super) q_gate_proj: Option<LinearWeight>,
+     pub(super) k_proj: LinearWeight,
+@@ -285,6 +308,13 @@ pub(super) struct Qwen4AttnWeights {
+     pub(super) kv_layer_idx: usize,
+ }
+ 
++impl Qwen4AttnWeights {
++    #[inline]
++    pub(super) fn has_q_gate(&self) -> bool {
++        self.qkvgi_proj.is_some() || self.qkvg_proj.is_some() || self.q_gate_proj.is_some()
++    }
++}
++
+ pub(super) enum Qwen4AttnBlock {
+     Gdn(Qwen4GdnWeights),
+     FullOrQsa(Qwen4AttnWeights),
 diff --git a/crates/onecat-models/src/qwen4_moe/weights.rs b/crates/onecat-models/src/qwen4_moe/weights.rs
-index cec3ec6528..0de2e9a12e 100644
+index cec3ec6528..0a96764190 100644
 --- a/crates/onecat-models/src/qwen4_moe/weights.rs
 +++ b/crates/onecat-models/src/qwen4_moe/weights.rs
-@@ -186,9 +186,12 @@ pub(super) fn resolve_mlp_block(arena: &WeightArena, mlp_prefix: &str) -> Result
+@@ -129,7 +129,13 @@ pub(super) fn resolve_qsa_or_full_attn_weights(
+     attn_prefix: &str,
+     kv_layer_idx: usize,
+     attn_output_gate: bool,
++    q_dim_local: i32,
++    kv_dim_local: i32,
+ ) -> Result<(Qwen4AttnWeights, Option<(i32, i32)>)> {
++    let qkvgi_proj = LinearWeight::resolve_opt(arena, &format!("{attn_prefix}.qkvgi_proj"));
++    let qkvgi_idx_out = qkvgi_proj
++        .as_ref()
++        .map_or(0, |w| (w.out_features() - 2 * q_dim_local - 2 * kv_dim_local).max(0));
+     let mut idx_dims = None;
+     let indexer = if let Some(qk_proj) =
+         LinearWeight::resolve_opt(arena, &format!("{attn_prefix}.indexer.index_qk_proj"))
+@@ -144,23 +150,62 @@ pub(super) fn resolve_qsa_or_full_attn_weights(
+             q_norm_w: DevicePtr::from_raw(q_norm_w),
+             k_norm_w: DevicePtr::from_raw(k_norm_w),
+         })
++    } else if qkvgi_idx_out > 0 && arena.has(&format!("{attn_prefix}.indexer.q_layernorm.weight")) {
++        let (q_meta, q_norm_w) = arena.get(&format!("{attn_prefix}.indexer.q_layernorm.weight"))?;
++        let (_, k_norm_w) = arena.get(&format!("{attn_prefix}.indexer.k_layernorm.weight"))?;
++        let idx_dim = q_meta.shape.first().copied().unwrap_or(128).max(1) as i32;
++        let idx_heads = ((qkvgi_idx_out / idx_dim) - 1).max(1);
++        idx_dims = Some((idx_heads, idx_dim));
++        Some(QsaIndexerWeights {
++            qk_proj: LinearWeight::Fp16 {
++                weight: DevicePtr::null(),
++                n: qkvgi_idx_out,
++                k: 0,
++            },
++            q_norm_w: DevicePtr::from_raw(q_norm_w),
++            k_norm_w: DevicePtr::from_raw(k_norm_w),
++        })
+     } else {
+         None
+     };
+-    let q_gate_proj = if attn_output_gate
+-        || arena.has(&format!("{attn_prefix}.q_gate_proj.weight"))
+-        || arena.has(&format!("{attn_prefix}.q_gate_proj.weight_packed"))
+-        || arena.has(&format!("{attn_prefix}.q_gate_proj.qweight"))
+-    {
+-        LinearWeight::resolve_opt(arena, &format!("{attn_prefix}.q_gate_proj"))
+-    } else {
++    let qkvg_proj = if qkvgi_proj.is_some() {
+         None
++    } else {
++        LinearWeight::resolve_opt(arena, &format!("{attn_prefix}.qkvg_proj"))
++    };
++    let (q_proj, q_gate_proj, k_proj, v_proj) = if qkvgi_proj.is_some() || qkvg_proj.is_some() {
++        let empty = || LinearWeight::Fp16 {
++            weight: DevicePtr::null(),
++            n: 0,
++            k: 0,
++        };
++        (empty(), None, empty(), empty())
++    } else {
++        let q_gate_proj = if attn_output_gate
++            || arena.has(&format!("{attn_prefix}.q_gate_proj.weight"))
++            || arena.has(&format!("{attn_prefix}.q_gate_proj.weight_packed"))
++            || arena.has(&format!("{attn_prefix}.q_gate_proj.qweight"))
++            || arena.has(&format!("{attn_prefix}.q_gate_proj.p12_sm"))
++        {
++            LinearWeight::resolve_opt(arena, &format!("{attn_prefix}.q_gate_proj"))
++        } else {
++            None
++        };
++        (
++            LinearWeight::resolve(arena, &format!("{attn_prefix}.q_proj"))?,
++            q_gate_proj,
++            LinearWeight::resolve(arena, &format!("{attn_prefix}.k_proj"))?,
++            LinearWeight::resolve(arena, &format!("{attn_prefix}.v_proj"))?,
++        )
+     };
+     let weights = Qwen4AttnWeights {
+-        q_proj: LinearWeight::resolve(arena, &format!("{attn_prefix}.q_proj"))?,
++        qkvgi_proj,
++        qkvgi_idx_out,
++        qkvg_proj,
++        q_proj,
+         q_gate_proj,
+-        k_proj: LinearWeight::resolve(arena, &format!("{attn_prefix}.k_proj"))?,
+-        v_proj: LinearWeight::resolve(arena, &format!("{attn_prefix}.v_proj"))?,
++        k_proj,
++        v_proj,
+         o_proj: LinearWeight::resolve(arena, &format!("{attn_prefix}.o_proj"))?,
+         m8_in_proj: None,
+         m8_in_ns: [0; 5],
+@@ -186,9 +231,12 @@ pub(super) fn resolve_mlp_block(arena: &WeightArena, mlp_prefix: &str) -> Result
      let w13_qweight_key = format!("{mlp_prefix}.experts.w13.qweight");
      let w13_packed_key = format!("{mlp_prefix}.experts.w13.weight_packed");
      let w13_weight_key = format!("{mlp_prefix}.experts.w13.weight");
@@ -7247,7 +8021,7 @@ index cec3ec6528..0de2e9a12e 100644
      if !has_moe {
          return Ok(MoeOrDenseMlp::Dense {
              gate_up: LinearWeight::resolve(arena, &format!("{mlp_prefix}.gate_up_proj"))?,
-@@ -203,7 +206,33 @@ pub(super) fn resolve_mlp_block(arena: &WeightArena, mlp_prefix: &str) -> Result
+@@ -203,7 +251,33 @@ pub(super) fn resolve_mlp_block(arena: &WeightArena, mlp_prefix: &str) -> Result
      let shared_down =
          LinearWeight::resolve_opt(arena, &format!("{mlp_prefix}.shared_expert.down_proj"));
  
@@ -7282,6 +8056,64 @@ index cec3ec6528..0de2e9a12e 100644
          let (_, w2_qw) = arena.get(&format!("{mlp_prefix}.experts.w2.qweight"))?;
          let (s13_meta, w13_sc) = arena.get(&format!("{mlp_prefix}.experts.w13.scales"))?;
          let (_, w2_sc) = arena.get(&format!("{mlp_prefix}.experts.w2.scales"))?;
+@@ -439,15 +513,33 @@ pub(super) fn resolve_target_layers(
+                         )?,
+                     }
+                 };
++                let in_proj_qkvz = LinearWeight::resolve_opt(
++                    arena,
++                    &format!("layers.{i}.linear_attn.in_proj_qkvz"),
++                );
++                let (in_proj_qkv, in_proj_z) = if in_proj_qkvz.is_some() {
++                    let empty = || LinearWeight::Fp16 {
++                        weight: DevicePtr::null(),
++                        n: 0,
++                        k: 0,
++                    };
++                    (empty(), empty())
++                } else {
++                    (
++                        LinearWeight::resolve(
++                            arena,
++                            &format!("layers.{i}.linear_attn.in_proj_qkv"),
++                        )?,
++                        LinearWeight::resolve(
++                            arena,
++                            &format!("layers.{i}.linear_attn.in_proj_z"),
++                        )?,
++                    )
++                };
+                 Qwen4AttnBlock::Gdn(Qwen4GdnWeights {
+-                    in_proj_qkv: LinearWeight::resolve(
+-                        arena,
+-                        &format!("layers.{i}.linear_attn.in_proj_qkv"),
+-                    )?,
+-                    in_proj_z: LinearWeight::resolve(
+-                        arena,
+-                        &format!("layers.{i}.linear_attn.in_proj_z"),
+-                    )?,
++                    in_proj_qkvz,
++                    in_proj_qkv,
++                    in_proj_z,
+                     in_proj_ba,
+                     out_proj: LinearWeight::resolve(
+                         arena,
+@@ -470,11 +562,15 @@ pub(super) fn resolve_target_layers(
+             _ => {
+                 let kv_layer_idx = num_kv_layers;
+                 num_kv_layers += 1;
++                let o_in = LinearWeight::resolve(arena, &format!("layers.{i}.self_attn.o_proj"))?.in_features() as usize;
++                let tp_inferred = ((model_cfg.num_attention_heads * model_cfg.head_dim) / o_in.max(1)).max(1);
+                 let (attn_w, idx_dims) = resolve_qsa_or_full_attn_weights(
+                     arena,
+                     &format!("layers.{i}.self_attn"),
+                     kv_layer_idx,
+                     model_cfg.attn_output_gate,
++                    o_in as i32,
++                    ((model_cfg.num_key_value_heads / tp_inferred).max(1) * model_cfg.head_dim) as i32,
+                 )?;
+                 if let Some((ih, id)) = idx_dims {
+                     has_qsa_indexer = true;
 diff --git a/crates/onecat-ops/src/attention.rs b/crates/onecat-ops/src/attention.rs
 index f5758394e0..f5b753530d 100644
 --- a/crates/onecat-ops/src/attention.rs
@@ -7336,7 +8168,7 @@ index 5aa57c7c68..001075c99c 100644
      OnecatMoeMxfp4PrepackDesc, OnecatMoeNvfp4GroupedDesc, OnecatMoeNvfp4PrepackDesc,
      OnecatMoeNvfp4SoftcapDesc, OnecatMoeRouterDesc, OnecatMoeRouterPlanDesc,
 diff --git a/crates/onecat-ops/src/linear.rs b/crates/onecat-ops/src/linear.rs
-index 60339fe141..a2df37d2b1 100644
+index 60339fe141..e24d83bcfe 100644
 --- a/crates/onecat-ops/src/linear.rs
 +++ b/crates/onecat-ops/src/linear.rs
 @@ -18,7 +18,7 @@ use crate::mem::{DeviceMutPtr, DevicePtr};
@@ -7348,7 +8180,7 @@ index 60339fe141..a2df37d2b1 100644
  
  /// Typed parameter bundle for WNA16 QPN repacking.
  #[derive(Debug, Copy, Clone)]
-@@ -47,6 +47,118 @@ pub fn gemm_fp16(sess: &Session, desc: &OnecatGemmFp16Desc, stream: OnecatStream
+@@ -47,6 +47,143 @@ pub fn gemm_fp16(sess: &Session, desc: &OnecatGemmFp16Desc, stream: OnecatStream
      Ok(())
  }
  
@@ -7376,6 +8208,31 @@ index 60339fe141..a2df37d2b1 100644
 +    check(unsafe {
 +        ffi::onecat_gemm_p12_split4(
 +            sess.raw(), desc, out0, out1, out2, out3, d0, d1, d2, d3, stream,
++        )
++    })?;
++    Ok(())
++}
++
++#[inline]
++#[allow(clippy::too_many_arguments)]
++pub fn gemm_p12_split5(
++    sess: &Session,
++    desc: &OnecatGemmP12Desc,
++    out0: *mut std::ffi::c_void,
++    out1: *mut std::ffi::c_void,
++    out2: *mut std::ffi::c_void,
++    out3: *mut std::ffi::c_void,
++    out4: *mut std::ffi::c_void,
++    d0: i32,
++    d1: i32,
++    d2: i32,
++    d3: i32,
++    d4: i32,
++    stream: OnecatStream,
++) -> Result<()> {
++    check(unsafe {
++        ffi::onecat_gemm_p12_split5(
++            sess.raw(), desc, out0, out1, out2, out3, out4, d0, d1, d2, d3, d4, stream,
 +        )
 +    })?;
 +    Ok(())
@@ -8627,10 +9484,132 @@ index 78083eba4b..0871a9680b 100644
      if let Some(m) = src.meta(key) {
          let f32b = bytes_to_f32(m.dtype, &src.read_tensor_vec(key)?)?;
 diff --git a/crates/onecat-weights/src/pack_gemma4_layers.rs b/crates/onecat-weights/src/pack_gemma4_layers.rs
-index 7728c05eb6..6acebefda8 100644
+index 7728c05eb6..e6897923d4 100644
 --- a/crates/onecat-weights/src/pack_gemma4_layers.rs
 +++ b/crates/onecat-weights/src/pack_gemma4_layers.rs
-@@ -230,6 +230,88 @@ pub(super) fn emit_sharded_phase(
+@@ -18,7 +18,7 @@ use crate::pack_ops::{bytes_to_f32, bytes_to_fp16, concat_rows};
+ use crate::pack_wna16::{
+     Wna16Config, Wna16Linear, concat_wna16, dequant_wna16_to_f32, emit_wna16, extract_wna16_linear,
+ };
+-use crate::source::WeightSource;
++use crate::source::{SourceDtype, WeightSource};
+ 
+ /// Reads `per_expert_scale` (`.router.per_expert_scale` or `.moe.per_expert_scale`), default 1.0.
+ pub(super) fn read_per_expert_scale_f32(
+@@ -94,38 +94,94 @@ pub(super) fn emit_sharded_phase(
+                 tp_size: tp,
+                 prepack_qpn2: opts.prepack_qpn2,
+             };
+-            emit_gemma4_linear(
+-                w,
+-                src,
+-                &format!("{lp}.self_attn.q_proj"),
+-                &format!("layers.{i}.self_attn.q_proj"),
+-                ShardMode::Col,
+-                ctx,
+-                None,
+-                wna16,
+-            )?;
+-            if !is_kv_shared {
++            let q_key = format!("{lp}.self_attn.q_proj.weight");
++            let k_key = format!("{lp}.self_attn.k_proj.weight");
++            let v_key = format!("{lp}.self_attn.v_proj.weight");
++            let need_v = !is_k_eq_v || has_v;
++            let can_fuse_p11b = !is_kv_shared
++                && wna16.is_none()
++                && matches!(detect_linear_fmt(src, &format!("{lp}.self_attn.q_proj")), Ok(LinearFmt::Dense))
++                && matches!(detect_linear_fmt(src, &format!("{lp}.self_attn.k_proj")), Ok(LinearFmt::Dense))
++                && (!need_v || matches!(detect_linear_fmt(src, &format!("{lp}.self_attn.v_proj")), Ok(LinearFmt::Dense)))
++                && src.meta(&q_key).is_some_and(|m| m.dtype == SourceDtype::Bf16 && m.shape.len() == 2 && m.shape[0] % tp == 0 && (m.shape[0] / tp) >= 64 && (m.shape[0] / tp) % 16 == 0 && m.shape[1] >= 64 && m.shape[1] % 16 == 0)
++                && src.meta(&k_key).is_some_and(|m| {
++                    let kvh = kv_heads.max(1);
++                    let hd = m.shape[0] / kvh;
++                    let kv_local = if kvh >= tp { (kvh / tp) * hd } else { hd };
++                    m.dtype == SourceDtype::Bf16 && m.shape.len() == 2
++                        && (kvh >= tp && kvh % tp == 0 || kvh < tp && tp % kvh == 0)
++                        && kv_local >= 64 && kv_local % 16 == 0
++                })
++                && (!need_v || src.meta(&v_key).is_some_and(|m| m.dtype == SourceDtype::Bf16 && m.shape.len() == 2));
++            if can_fuse_p11b {
++                let qm = src.meta(&q_key).expect("q_proj meta").clone();
++                let km = src.meta(&k_key).expect("k_proj meta").clone();
++                let q_local = qm.shape[0] / tp;
++                let kvh = kv_heads.max(1);
++                let hd = km.shape[0] / kvh;
++                let (kv_off, kv_local) = if kvh >= tp {
++                    let loc = (kvh / tp) * hd;
++                    (rank * loc, loc)
++                } else {
++                    let rep = tp / kvh;
++                    ((rank / rep) * hd, hd)
++                };
++                let q_raw = src.read_row_slice(&q_key, rank * q_local, q_local)?;
++                let k_raw = src.read_row_slice(&k_key, kv_off, kv_local)?;
++                if need_v {
++                    let v_raw = src.read_row_slice(&v_key, kv_off, kv_local)?;
++                    let fused = concat_rows(&[&q_raw, &k_raw, &v_raw]);
++                    crate::p12_pack::emit_p12_bf16_tensor(
++                        w,
++                        &format!("layers.{i}.self_attn.qkv_proj"),
++                        &fused,
++                        q_local + 2 * kv_local,
++                        qm.shape[1],
++                    )?;
++                } else {
++                    let fused = concat_rows(&[&q_raw, &k_raw]);
++                    crate::p12_pack::emit_p12_bf16_tensor(
++                        w,
++                        &format!("layers.{i}.self_attn.qk_proj"),
++                        &fused,
++                        q_local + kv_local,
++                        qm.shape[1],
++                    )?;
++                }
++            } else {
+                 emit_gemma4_linear(
+                     w,
+                     src,
+-                    &format!("{lp}.self_attn.k_proj"),
+-                    &format!("layers.{i}.self_attn.k_proj"),
+-                    ShardMode::KvCol,
++                    &format!("{lp}.self_attn.q_proj"),
++                    &format!("layers.{i}.self_attn.q_proj"),
++                    ShardMode::Col,
+                     ctx,
+-                    Some(kv_heads),
++                    None,
+                     wna16,
+                 )?;
+-                if !is_k_eq_v || has_v {
++                if !is_kv_shared {
+                     emit_gemma4_linear(
+                         w,
+                         src,
+-                        &format!("{lp}.self_attn.v_proj"),
+-                        &format!("layers.{i}.self_attn.v_proj"),
++                        &format!("{lp}.self_attn.k_proj"),
++                        &format!("layers.{i}.self_attn.k_proj"),
+                         ShardMode::KvCol,
+                         ctx,
+                         Some(kv_heads),
+                         wna16,
+                     )?;
++                    if need_v {
++                        emit_gemma4_linear(
++                            w,
++                            src,
++                            &format!("{lp}.self_attn.v_proj"),
++                            &format!("layers.{i}.self_attn.v_proj"),
++                            ShardMode::KvCol,
++                            ctx,
++                            Some(kv_heads),
++                            wna16,
++                        )?;
++                    }
+                 }
+             }
+             emit_gemma4_linear(
+@@ -230,6 +286,88 @@ pub(super) fn emit_sharded_phase(
      Ok(())
  }
  
@@ -9638,6 +10617,161 @@ index d702bbecc5..016ed8c6b1 100644
              let mut fp16 = vec![0u8; vl * h * 2];
              if valid_cnt > 0 {
                  let raw = src.read_row_slice(&key, r_start, valid_cnt)?;
+diff --git a/crates/onecat-weights/src/pack_muse_glimmer_dflash2.rs b/crates/onecat-weights/src/pack_muse_glimmer_dflash2.rs
+index 90f890a62a..1c2d750887 100644
+--- a/crates/onecat-weights/src/pack_muse_glimmer_dflash2.rs
++++ b/crates/onecat-weights/src/pack_muse_glimmer_dflash2.rs
+@@ -10,8 +10,11 @@ use anyhow::{Context, Result, bail};
+ use serde_json::Value;
+ 
+ use crate::hf_linear::{
+-    RankCtx, ShardMode, emit_fp16_tensor, emit_fused_gate_up, emit_sharded_linear, has_linear,
++    RankCtx, ShardMode, emit_fp16_tensor, emit_fused_gate_up, emit_sharded_linear, has_linear, slice_2d_for_rank,
+ };
++use crate::p12_pack::{emit_p12_bf16_tensor, pack_bf16_to_p12};
++use crate::pack_ops::concat_rows;
++use crate::source::SourceDtype;
+ use crate::onecw_writer::OnecwWriter;
+ use crate::pack_dflash2::{
+     DFlash2SourceKind, DFlash2Spec, detect_dflash2_source, pack_dflash2_replicated_phase,
+@@ -65,6 +68,7 @@ pub(super) fn emit_replicated(
+     writers: &mut [OnecwWriter],
+     tp: usize,
+     prepack_qpn2: bool,
++    use_p12: bool,
+ ) -> Result<()> {
+     match detect_dflash2_source(df_dir)? {
+         Some(DFlash2SourceKind::Gguf) => {
+@@ -97,13 +101,23 @@ pub(super) fn emit_replicated(
+         1.0,
+     )?;
+ 
+-    emit_rep_linear_all(
+-        writers,
+-        &src,
+-        &join_pfx(pfx, "fc"),
+-        "dflash2.fc",
+-        prepack_qpn2,
+-    )?;
++    let fc_key = format!("{}.weight", join_pfx(pfx, "fc"));
++    if use_p12 && src.meta(&fc_key).is_some_and(|m| m.dtype == SourceDtype::Bf16 && m.shape.len() == 2 && m.shape[1] % 16 == 0) {
++        let sh = src.meta(&fc_key).context("missing fc meta")?.shape.clone();
++        let raw = src.read_tensor_vec(&fc_key)?;
++        let p = pack_bf16_to_p12(&raw, sh[0], sh[1])?;
++        for b in p.into_blobs("dflash2.fc", sh[0], sh[1]) {
++            emit_rep_raw_all(writers, &b.name, &b.bytes, b.dtype, "row_major", b.shape, 1.0)?;
++        }
++    } else {
++        emit_rep_linear_all(
++            writers,
++            &src,
++            &join_pfx(pfx, "fc"),
++            "dflash2.fc",
++            prepack_qpn2,
++        )?;
++    }
+     emit_rep_fp16_all(
+         writers,
+         &src,
+@@ -120,12 +134,28 @@ pub(super) fn emit_replicated(
+     for d in 0..spec.num_layers {
+         for rel_s in LAYER_REP_KEYS {
+             let rel = format!("layers.{d}.{rel_s}");
+-            emit_rep_fp16_all(
+-                writers,
+-                &src,
+-                &join_pfx(pfx, &rel),
+-                &format!("dflash2.{rel}"),
+-            )?;
++            let src_k = join_pfx(pfx, &rel);
++            if use_p12
++                && rel_s.ends_with(".kernel_projection.weight")
++                && src.meta(&src_k).is_some_and(|m| {
++                    m.dtype == SourceDtype::Bf16
++                        && m.shape.len() == 2
++                        && m.shape[0] >= 64
++                        && m.shape[1] >= 64
++                        && m.shape[0] % 16 == 0
++                        && m.shape[1] % 16 == 0
++                })
++            {
++                let sh = src.meta(&src_k).context("missing kernel_projection meta")?.shape.clone();
++                let raw = src.read_tensor_vec(&src_k)?;
++                let p = pack_bf16_to_p12(&raw, sh[0], sh[1])?;
++                let dst_pfx = format!("dflash2.layers.{d}.{}", rel_s.trim_end_matches(".weight"));
++                for b in p.into_blobs(&dst_pfx, sh[0], sh[1]) {
++                    emit_rep_raw_all(writers, &b.name, &b.bytes, b.dtype, "row_major", b.shape, 1.0)?;
++                }
++            } else {
++                emit_rep_fp16_all(writers, &src, &src_k, &format!("dflash2.{rel}"))?;
++            }
+         }
+     }
+     let sel_hp = "candidate_selector.hidden_projection.weight";
+@@ -142,6 +172,7 @@ pub(super) fn emit_sharded(
+     tp: usize,
+     padded_vocab: usize,
+     prepack_qpn2: bool,
++    use_p12: bool,
+ ) -> Result<()> {
+     match detect_dflash2_source(df_dir)? {
+         Some(DFlash2SourceKind::Gguf) => {
+@@ -169,24 +200,38 @@ pub(super) fn emit_sharded(
+                 ("mlp.down_proj", ShardMode::Row, None),
+             ] {
+                 let rel = format!("layers.{d}.{rel_s}");
+-                emit_sharded_linear(
+-                    writer,
+-                    &src,
+-                    &join_pfx(pfx, &rel),
+-                    &format!("dflash2.{rel}"),
+-                    mode,
+-                    ctx,
+-                    kv_arg,
+-                )?;
++                let src_rel = join_pfx(pfx, &rel);
++                let dst_rel = format!("dflash2.{rel}");
++                let w_key = format!("{src_rel}.weight");
++                if use_p12 && src.meta(&w_key).is_some_and(|m| m.dtype == SourceDtype::Bf16) {
++                    let (raw, sh, _) = slice_2d_for_rank(&src, &w_key, mode, ctx, kv_arg)?;
++                    if sh[1] % 16 == 0 {
++                        emit_p12_bf16_tensor(writer, &dst_rel, &raw, sh[0], sh[1])?;
++                    } else {
++                        emit_sharded_linear(writer, &src, &src_rel, &dst_rel, mode, ctx, kv_arg)?;
++                    }
++                } else {
++                    emit_sharded_linear(writer, &src, &src_rel, &dst_rel, mode, ctx, kv_arg)?;
++                }
++            }
++            let g_pfx = join_pfx(pfx, &format!("layers.{d}.mlp.gate_proj"));
++            let u_pfx = join_pfx(pfx, &format!("layers.{d}.mlp.up_proj"));
++            let gu_dst = format!("dflash2.layers.{d}.mlp.gate_up_proj");
++            if use_p12
++                && src.meta(&format!("{g_pfx}.weight")).is_some_and(|m| m.dtype == SourceDtype::Bf16)
++                && src.meta(&format!("{u_pfx}.weight")).is_some_and(|m| m.dtype == SourceDtype::Bf16)
++            {
++                let (g_raw, g_sh, _) = slice_2d_for_rank(&src, &format!("{g_pfx}.weight"), ShardMode::Col, ctx, None)?;
++                let (u_raw, u_sh, _) = slice_2d_for_rank(&src, &format!("{u_pfx}.weight"), ShardMode::Col, ctx, None)?;
++                if g_sh[1] == u_sh[1] && g_sh[1] % 16 == 0 {
++                    let merged = concat_rows(&[g_raw.as_slice(), u_raw.as_slice()]);
++                    emit_p12_bf16_tensor(writer, &gu_dst, &merged, g_sh[0] + u_sh[0], g_sh[1])?;
++                } else {
++                    emit_fused_gate_up(writer, &src, &g_pfx, &u_pfx, &gu_dst, ctx)?;
++                }
++            } else {
++                emit_fused_gate_up(writer, &src, &g_pfx, &u_pfx, &gu_dst, ctx)?;
+             }
+-            emit_fused_gate_up(
+-                writer,
+-                &src,
+-                &join_pfx(pfx, &format!("layers.{d}.mlp.gate_proj")),
+-                &join_pfx(pfx, &format!("layers.{d}.mlp.up_proj")),
+-                &format!("dflash2.layers.{d}.mlp.gate_up_proj"),
+-                ctx,
+-            )?;
+         }
+         for cb in [
+             "candidate_selector.predecessor_codebook",
 diff --git a/crates/onecat-weights/src/pack_muse_glimmer_tests.rs b/crates/onecat-weights/src/pack_muse_glimmer_tests.rs
 index 616538be8f..81edee995f 100644
 --- a/crates/onecat-weights/src/pack_muse_glimmer_tests.rs
@@ -9659,7 +10793,7 @@ index 616538be8f..81edee995f 100644
              dflash2_dir: Some(df.0.clone()),
              prepack_qpn2: false,
 diff --git a/crates/onecat-weights/src/pack_qwen4.rs b/crates/onecat-weights/src/pack_qwen4.rs
-index 220e424748..9d37f5fffa 100644
+index 220e424748..8c95cc1160 100644
 --- a/crates/onecat-weights/src/pack_qwen4.rs
 +++ b/crates/onecat-weights/src/pack_qwen4.rs
 @@ -205,7 +205,7 @@ pub fn pack_qwen4_to_onecw_with_options(
@@ -9714,6 +10848,34 @@ index 220e424748..9d37f5fffa 100644
      }
      for w in &mut writers {
          w.finish_replicated_phase()?;
+@@ -595,11 +614,27 @@ fn prepare_replicated_layer(
+             }
+         }
+         if store.has(&format!("{lp}.self_attn.indexer.index_qk_proj.weight")) {
++            let idx_fused_into_qkvgi = {
++                let qk = format!("{lp}.self_attn.q_proj.weight");
++                let kk = format!("{lp}.self_attn.k_proj.weight");
++                let vk = format!("{lp}.self_attn.v_proj.weight");
++                let ik = format!("{lp}.self_attn.indexer.index_qk_proj.weight");
++                matches!(
++                    (store.meta(&qk), store.meta(&kk), store.meta(&vk), store.meta(&ik)),
++                    (Some(qm), Some(km), Some(vm), Some(im))
++                        if qm.dtype == crate::RawStDtype::Bf16 && km.dtype == crate::RawStDtype::Bf16 && vm.dtype == crate::RawStDtype::Bf16 && im.dtype == crate::RawStDtype::Bf16
++                        && qm.shape.len() == 2 && im.shape.len() == 2
++                        && im.shape[1] == qm.shape[1] && (im.shape[0] % 8) == 0
++                )
++            };
+             for sub in [
+                 "index_qk_proj.weight",
+                 "q_layernorm.weight",
+                 "k_layernorm.weight",
+             ] {
++                if sub == "index_qk_proj.weight" && idx_fused_into_qkvgi {
++                    continue;
++                }
+                 out.push(read_rep_fp16(
+                     store,
+                     &format!("{lp}.self_attn.indexer.{sub}"),
 diff --git a/crates/onecat-weights/src/pack_qwen4_aux.rs b/crates/onecat-weights/src/pack_qwen4_aux.rs
 index 0d167eb323..ea64602346 100644
 --- a/crates/onecat-weights/src/pack_qwen4_aux.rs
@@ -9929,7 +11091,7 @@ index 0d167eb323..ea64602346 100644
          writers,
          &format!("layers.{pli}.ple.weight_scale"),
 diff --git a/crates/onecat-weights/src/pack_qwen4_layers.rs b/crates/onecat-weights/src/pack_qwen4_layers.rs
-index c8815a853e..92d30b3736 100644
+index c8815a853e..a2b066fc9b 100644
 --- a/crates/onecat-weights/src/pack_qwen4_layers.rs
 +++ b/crates/onecat-weights/src/pack_qwen4_layers.rs
 @@ -9,7 +9,7 @@ use serde_json::Value;
@@ -9950,7 +11112,7 @@ index c8815a853e..92d30b3736 100644
  use crate::stream_writer::{StreamingOnecwWriter, bytes_to_f32_raw, bytes_to_fp16_raw};
  
  struct PreparedQwen4Layer {
-@@ -87,30 +87,53 @@ fn prepare_qwen4_layer(
+@@ -87,30 +87,86 @@ fn prepare_qwen4_layer(
                  .ok_or_else(|| anyhow::anyhow!("missing '{key}'"))?;
              let (dtype, raw) = read_tensor_fp16_if_fp8(store, &key)?;
              let eb = dtype.elem_bytes();
@@ -9971,7 +11133,40 @@ index c8815a853e..92d30b3736 100644
 -                per_rank.push(concat_rows(&[&q, &k, &v]));
 +            let l_rows = 2 * k_local + v_local;
 +            let l_cols = m.shape[1];
-+            if dtype == RawStDtype::Bf16
++            let z_pref = format!("{lp}.linear_attn.in_proj_z");
++            let zk = format!("{z_pref}.weight");
++            let can_fuse_qkvz = dtype == RawStDtype::Bf16
++                && nvfp4_linear_info(store, &z_pref)?.is_none()
++                && store.meta(&zk).is_some_and(|zm| {
++                    zm.dtype == RawStDtype::Bf16
++                        && zm.shape.len() == 2
++                        && zm.shape[0] == v_local * tp
++                        && zm.shape[1] == l_cols
++                })
++                && l_rows >= 64
++                && v_local >= 64
++                && l_cols >= 64
++                && l_rows.is_multiple_of(16)
++                && v_local.is_multiple_of(16)
++                && l_cols.is_multiple_of(16);
++            if can_fuse_qkvz {
++                let zm = store.meta(&zk).ok_or_else(|| anyhow::anyhow!("missing '{zk}'"))?;
++                let z_raw = store.read_tensor(&zk)?;
++                let mut per_rank = Vec::with_capacity(tp);
++                for r in 0..tp {
++                    let q = row_slice_bytes(&raw, &m.shape, eb, r * k_local, k_local)?;
++                    let k = row_slice_bytes(&raw, &m.shape, eb, q_total + r * k_local, k_local)?;
++                    let v = row_slice_bytes(&raw, &m.shape, eb, 2 * q_total + r * v_local, v_local)?;
++                    let z = row_slice_bytes(&z_raw, &zm.shape, 2, r * v_local, v_local)?;
++                    per_rank.push(concat_rows(&[q, k, v, z]));
++                }
++                attn_tensors.extend(pack_ranks_to_p12_sharded(
++                    &format!("layers.{i}.linear_attn.in_proj_qkvz"),
++                    l_rows + v_local,
++                    l_cols,
++                    &per_rank,
++                )?);
++            } else if dtype == RawStDtype::Bf16
 +                && l_rows >= 64
 +                && l_cols >= 64
 +                && l_rows.is_multiple_of(16)
@@ -10027,8 +11222,233 @@ index c8815a853e..92d30b3736 100644
          }
  
          let ckey = format!("{lp}.linear_attn.conv1d.weight");
+@@ -149,7 +205,13 @@ fn prepare_qwen4_layer(
+             per_rank: c_per_rank,
+         });
+ 
++        let qkvz_emitted = attn_tensors
++            .iter()
++            .any(|t| t.canon == format!("layers.{i}.linear_attn.in_proj_qkvz.p12_sm"));
+         for sub in ["in_proj_z", "in_proj_a", "in_proj_b"] {
++            if sub == "in_proj_z" && qkvz_emitted {
++                continue;
++            }
+             attn_tensors.extend(prepare_sharded_linear(
+                 store,
+                 &format!("{lp}.linear_attn.{sub}"),
+@@ -192,6 +254,7 @@ fn prepare_qwen4_layer(
+     } else {
+         let q_pref = format!("{lp}.self_attn.q_proj");
+         let local_qh = spec.num_q_heads / tp;
++        let mut kv_emitted = false;
+         if let Some((ck, sk, eff)) = nvfp4_linear_info(store, &q_pref)? {
+             let cm = store
+                 .meta(&ck)
+@@ -272,13 +335,41 @@ fn prepare_qwen4_layer(
+                 let chunk_rows = local_qh * 2 * spec.head_dim;
+                 let (q_dtype, raw) = read_tensor_fp16_if_fp8(store, &qk)?;
+                 let eb = q_dtype.elem_bytes();
++                let q_rows = local_qh * spec.head_dim;
++                let q_cols = spec.hidden_size;
++                let kk = format!("{lp}.self_attn.k_proj.weight");
++                let vk = format!("{lp}.self_attn.v_proj.weight");
++                let local_kvh = if spec.num_kv_heads >= tp {
++                    spec.num_kv_heads / tp
++                } else {
++                    1
++                };
++                let kv_rows = local_kvh * spec.head_dim;
++                let can_fuse_qkvg = q_dtype == RawStDtype::Bf16
++                    && nvfp4_linear_info(store, &format!("{lp}.self_attn.k_proj"))?.is_none()
++                    && nvfp4_linear_info(store, &format!("{lp}.self_attn.v_proj"))?.is_none()
++                    && store.meta(&kk).is_some_and(|m| m.dtype == RawStDtype::Bf16 && m.shape.len() == 2 && m.shape[1] == q_cols)
++                    && store.meta(&vk).is_some_and(|m| m.dtype == RawStDtype::Bf16 && m.shape.len() == 2 && m.shape[1] == q_cols)
++                    && (spec.num_kv_heads >= tp && spec.num_kv_heads.is_multiple_of(tp)
++                        || spec.num_kv_heads < tp && tp.is_multiple_of(spec.num_kv_heads))
++                    && q_rows >= 64
++                    && kv_rows >= 64
++                    && q_cols >= 64
++                    && q_rows.is_multiple_of(16)
++                    && kv_rows.is_multiple_of(16)
++                    && q_cols.is_multiple_of(16);
++                let use_p11b = q_dtype == RawStDtype::Bf16
++                    && q_rows >= 64
++                    && q_cols >= 64
++                    && q_rows.is_multiple_of(16)
++                    && q_cols.is_multiple_of(16);
+                 let (mut q_per_rank, mut g_per_rank) =
+                     (Vec::with_capacity(tp), Vec::with_capacity(tp));
+                 for r in 0..tp {
+                     let sl = row_slice_bytes(&raw, &qm.shape, eb, r * chunk_rows, chunk_rows)?;
+-                    let fp16 = bytes_to_fp16_raw(q_dtype, sl)?;
++                    let src_2b = if use_p11b { sl.to_vec() } else { bytes_to_fp16_raw(q_dtype, sl)? };
+                     let (q_only, q_gate) = deinterleave_q_and_gate(
+-                        &fp16,
++                        &src_2b,
+                         local_qh,
+                         spec.head_dim,
+                         spec.hidden_size * 2,
+@@ -286,23 +377,96 @@ fn prepare_qwen4_layer(
+                     q_per_rank.push(q_only);
+                     g_per_rank.push(q_gate);
+                 }
+-                let sh = vec![(local_qh * spec.head_dim) as i64, spec.hidden_size as i64];
+-                attn_tensors.push(ShardedTensor {
+-                    canon: format!("layers.{i}.self_attn.q_proj.weight"),
+-                    dtype: "fp16",
+-                    layout: "row_major",
+-                    global_scale: 1.0,
+-                    shape: sh.clone(),
+-                    per_rank: q_per_rank,
+-                });
+-                attn_tensors.push(ShardedTensor {
+-                    canon: format!("layers.{i}.self_attn.q_gate_proj.weight"),
+-                    dtype: "fp16",
+-                    layout: "row_major",
+-                    global_scale: 1.0,
+-                    shape: sh,
+-                    per_rank: g_per_rank,
+-                });
++                if can_fuse_qkvg {
++                    let km = store.meta(&kk).ok_or_else(|| anyhow::anyhow!("missing '{kk}'"))?;
++                    let vm = store.meta(&vk).ok_or_else(|| anyhow::anyhow!("missing '{vk}'"))?;
++                    let k_raw = store.read_tensor(&kk)?;
++                    let v_raw = store.read_tensor(&vk)?;
++                    let ik = format!("{lp}.self_attn.indexer.index_qk_proj.weight");
++                    let idx_opt = store.meta(&ik).filter(|im| {
++                        im.dtype == crate::RawStDtype::Bf16
++                            && im.shape.len() == 2
++                            && im.shape[1] == q_cols
++                            && (im.shape[0] % 8) == 0
++                    });
++                    let idx_raw_opt = if idx_opt.is_some() {
++                        Some(store.read_tensor(&ik)?)
++                    } else {
++                        None
++                    };
++                    let idx_rows = idx_opt.map(|im| im.shape[0]).unwrap_or(0);
++                    let mut fused_per_rank = Vec::with_capacity(tp);
++                    for r in 0..tp {
++                        let kv_row_off = if spec.num_kv_heads >= tp {
++                            r * kv_rows
++                        } else {
++                            let rep = tp / spec.num_kv_heads;
++                            (r / rep) * spec.head_dim
++                        };
++                        let k_sl = row_slice_bytes(&k_raw, &km.shape, 2, kv_row_off, kv_rows)?;
++                        let v_sl = row_slice_bytes(&v_raw, &vm.shape, 2, kv_row_off, kv_rows)?;
++                        if let Some(ref idx_raw) = idx_raw_opt {
++                            fused_per_rank.push(concat_rows(&[
++                                &q_per_rank[r],
++                                &g_per_rank[r],
++                                k_sl,
++                                v_sl,
++                                idx_raw.as_slice(),
++                            ]));
++                        } else {
++                            fused_per_rank.push(concat_rows(&[&q_per_rank[r], &g_per_rank[r], k_sl, v_sl]));
++                        }
++                    }
++                    if idx_rows > 0 {
++                        attn_tensors.extend(pack_ranks_to_p12_sharded(
++                            &format!("layers.{i}.self_attn.qkvgi_proj"),
++                            2 * q_rows + 2 * kv_rows + idx_rows,
++                            q_cols,
++                            &fused_per_rank,
++                        )?);
++                    } else {
++                        attn_tensors.extend(pack_ranks_to_p12_sharded(
++                            &format!("layers.{i}.self_attn.qkvg_proj"),
++                            2 * q_rows + 2 * kv_rows,
++                            q_cols,
++                            &fused_per_rank,
++                        )?);
++                    }
++                    kv_emitted = true;
++                } else {
++                    if use_p11b {
++                        attn_tensors.extend(pack_ranks_to_p12_sharded(
++                            &format!("layers.{i}.self_attn.q_proj"),
++                            q_rows,
++                            q_cols,
++                            &q_per_rank,
++                        )?);
++                        attn_tensors.extend(pack_ranks_to_p12_sharded(
++                            &format!("layers.{i}.self_attn.q_gate_proj"),
++                            q_rows,
++                            q_cols,
++                            &g_per_rank,
++                        )?);
++                    } else {
++                        let sh = vec![q_rows as i64, q_cols as i64];
++                        attn_tensors.push(ShardedTensor {
++                            canon: format!("layers.{i}.self_attn.q_proj.weight"),
++                            dtype: "fp16",
++                            layout: "row_major",
++                            global_scale: 1.0,
++                            shape: sh.clone(),
++                            per_rank: q_per_rank,
++                        });
++                        attn_tensors.push(ShardedTensor {
++                            canon: format!("layers.{i}.self_attn.q_gate_proj.weight"),
++                            dtype: "fp16",
++                            layout: "row_major",
++                            global_scale: 1.0,
++                            shape: sh,
++                            per_rank: g_per_rank,
++                        });
++                    }
++                }
+             } else {
+                 attn_tensors.push(prepare_sharded_fp16(
+                     store,
+@@ -314,24 +478,26 @@ fn prepare_qwen4_layer(
+                 )?);
+             }
+         }
+-        attn_tensors.extend(prepare_kv_sharded_linear(
+-            store,
+-            &format!("{lp}.self_attn.k_proj"),
+-            &format!("layers.{i}.self_attn.k_proj"),
+-            spec.num_kv_heads,
+-            spec.head_dim,
+-            tp,
+-            expert_threads,
+-        )?);
+-        attn_tensors.extend(prepare_kv_sharded_linear(
+-            store,
+-            &format!("{lp}.self_attn.v_proj"),
+-            &format!("layers.{i}.self_attn.v_proj"),
+-            spec.num_kv_heads,
+-            spec.head_dim,
+-            tp,
+-            expert_threads,
+-        )?);
++        if !kv_emitted {
++            attn_tensors.extend(prepare_kv_sharded_linear(
++                store,
++                &format!("{lp}.self_attn.k_proj"),
++                &format!("layers.{i}.self_attn.k_proj"),
++                spec.num_kv_heads,
++                spec.head_dim,
++                tp,
++                expert_threads,
++            )?);
++            attn_tensors.extend(prepare_kv_sharded_linear(
++                store,
++                &format!("{lp}.self_attn.v_proj"),
++                &format!("layers.{i}.self_attn.v_proj"),
++                spec.num_kv_heads,
++                spec.head_dim,
++                tp,
++                expert_threads,
++            )?);
++        }
+         attn_tensors.extend(prepare_sharded_linear(
+             store,
+             &format!("{lp}.self_attn.o_proj"),
 diff --git a/crates/onecat-weights/src/pack_qwen4_linear.rs b/crates/onecat-weights/src/pack_qwen4_linear.rs
-index 4850f84581..433d134581 100644
+index 4850f84581..285e6e42bf 100644
 --- a/crates/onecat-weights/src/pack_qwen4_linear.rs
 +++ b/crates/onecat-weights/src/pack_qwen4_linear.rs
 @@ -214,6 +214,26 @@ pub(crate) fn prepare_sharded_fp16(
@@ -10099,7 +11519,35 @@ index 4850f84581..433d134581 100644
          format!("{canon_prefix}.weight"),
          axis,
          tp,
-@@ -550,10 +600,34 @@ pub(crate) fn prepare_fused_gate_up_linear(
+@@ -343,9 +393,26 @@ pub(crate) fn prepare_kv_sharded_linear(
+             },
+         ]);
+     }
++    let wk = format!("{src_prefix}.weight");
++    if let Some(m) = store.meta(&wk)
++        && m.dtype == RawStDtype::Bf16
++        && m.shape.len() == 2
++        && head_dim >= 64
++        && m.shape[1] >= 64
++        && head_dim.is_multiple_of(16)
++        && m.shape[1].is_multiple_of(16)
++    {
++        let raw = store.read_tensor(&wk)?;
++        let mut head_bf16 = Vec::with_capacity(num_kv_heads);
++        for h in 0..num_kv_heads {
++            head_bf16.push(row_slice_bytes(&raw, &m.shape, 2, h * head_dim, head_dim)?.to_vec());
++        }
++        let per_rank: Vec<Vec<u8>> = (0..tp).map(|r| head_bf16[r / rep].clone()).collect();
++        return pack_ranks_to_p12_sharded(canon_prefix, head_dim, m.shape[1], &per_rank);
++    }
+     Ok(vec![prepare_kv_sharded_fp16(
+         store,
+-        &format!("{src_prefix}.weight"),
++        &wk,
+         format!("{canon_prefix}.weight"),
+         num_kv_heads,
+         head_dim,
+@@ -550,10 +617,34 @@ pub(crate) fn prepare_fused_gate_up_linear(
              },
          ]);
      }
@@ -10164,7 +11612,7 @@ index 698ea763ac..28a911485f 100644
          canon_prefix: String,
          data: DenseMoeData,
 diff --git a/crates/onecat-weights/src/pack_qwen4_moe_3d.rs b/crates/onecat-weights/src/pack_qwen4_moe_3d.rs
-index 45631f046f..bed2b0a50c 100644
+index 45631f046f..9ad6d32105 100644
 --- a/crates/onecat-weights/src/pack_qwen4_moe_3d.rs
 +++ b/crates/onecat-weights/src/pack_qwen4_moe_3d.rs
 @@ -6,7 +6,7 @@ use anyhow::{Result, bail};
@@ -10176,7 +11624,68 @@ index 45631f046f..bed2b0a50c 100644
  };
  use crate::pack_qwen4_aux::{append_col_split_tp, row_slice_bytes};
  use crate::st_reader::RawSafetensorsStore;
-@@ -96,8 +96,20 @@ pub(crate) fn prepare_packed3d_dense(
+@@ -22,6 +22,15 @@ pub(crate) fn prepare_per_expert_dense(
+     tp: usize,
+ ) -> Result<PreparedMoePayload> {
+     let inter_local = moe_inter / tp;
++    let e0_g = store.meta(&format!("{base}.0.gate_proj.weight"));
++    let e0_u = store.meta(&format!("{base}.0.up_proj.weight"));
++    let e0_d = store.meta(&format!("{base}.0.down_proj.weight"));
++    let is_bf16_p12 = num_experts > 0
++        && e0_g.is_some_and(|m| m.dtype == crate::st_reader::RawStDtype::Bf16)
++        && e0_u.is_some_and(|m| m.dtype == crate::st_reader::RawStDtype::Bf16)
++        && e0_d.is_some_and(|m| m.dtype == crate::st_reader::RawStDtype::Bf16)
++        && hidden_size.is_multiple_of(16)
++        && inter_local.is_multiple_of(16);
+     let mut w13_per_rank: Vec<Vec<u8>> = (0..tp)
+         .map(|_| Vec::with_capacity(num_experts * 2 * inter_local * hidden_size * 2))
+         .collect();
+@@ -41,9 +50,9 @@ pub(crate) fn prepare_per_expert_dense(
+         let dm = store
+             .meta(&dwk)
+             .ok_or_else(|| anyhow::anyhow!("missing '{dwk}'"))?;
+-        let gw = bytes_to_fp16_raw(gm.dtype, &store.read_tensor(&gwk)?)?;
+-        let uw = bytes_to_fp16_raw(um.dtype, &store.read_tensor(&uwk)?)?;
+-        let dw = bytes_to_fp16_raw(dm.dtype, &store.read_tensor(&dwk)?)?;
++        let gw = if is_bf16_p12 { store.read_tensor(&gwk)? } else { bytes_to_fp16_raw(gm.dtype, &store.read_tensor(&gwk)?)? };
++        let uw = if is_bf16_p12 { store.read_tensor(&uwk)? } else { bytes_to_fp16_raw(um.dtype, &store.read_tensor(&uwk)?)? };
++        let dw = if is_bf16_p12 { store.read_tensor(&dwk)? } else { bytes_to_fp16_raw(dm.dtype, &store.read_tensor(&dwk)?)? };
+         for (r, slot) in w13_per_rank.iter_mut().enumerate().take(tp) {
+             let r_inter = r * inter_local;
+             slot.extend_from_slice(row_slice_bytes(&gw, &gm.shape, 2, r_inter, inter_local)?);
+@@ -51,6 +60,31 @@ pub(crate) fn prepare_per_expert_dense(
+         }
+         append_col_split_tp(&dw, hidden_size, moe_inter, 2, &mut w2_per_rank)?;
+     }
++    if is_bf16_p12 {
++        let mut w13_p12 = Vec::with_capacity(tp);
++        let mut w2_p12 = Vec::with_capacity(tp);
++        for r in 0..tp {
++            w13_p12.push(crate::p12_pack::pack_bf16_moe_to_p12(
++                &w13_per_rank[r],
++                num_experts,
++                2 * inter_local,
++                hidden_size,
++            )?);
++            w2_p12.push(crate::p12_pack::pack_bf16_moe_to_p12(
++                &w2_per_rank[r],
++                num_experts,
++                hidden_size,
++                inter_local,
++            )?);
++        }
++        return Ok(PreparedMoePayload::P12Experts {
++            canon_prefix: canon_mlp_prefix.to_string(),
++            data: P12MoeData {
++                w13_per_rank: w13_p12,
++                w2_per_rank: w2_p12,
++            },
++        });
++    }
+     Ok(PreparedMoePayload::DenseExperts {
+         canon_prefix: canon_mlp_prefix.to_string(),
+         data: DenseMoeData {
+@@ -96,8 +130,20 @@ pub(crate) fn prepare_packed3d_dense(
              dm.shape
          );
      }
@@ -10199,7 +11708,7 @@ index 45631f046f..bed2b0a50c 100644
      let gu_exp_bytes = 2 * moe_inter * hidden_size * 2;
      let d_exp_bytes = hidden_size * moe_inter * 2;
      let mut w13_per_rank: Vec<Vec<u8>> = (0..tp)
-@@ -125,6 +137,31 @@ pub(crate) fn prepare_packed3d_dense(
+@@ -125,6 +171,31 @@ pub(crate) fn prepare_packed3d_dense(
          let d_e = &d_raw[e * d_exp_bytes..(e + 1) * d_exp_bytes];
          append_col_split_tp(d_e, hidden_size, moe_inter, 2, &mut w2_per_rank)?;
      }
@@ -12334,10 +13843,10 @@ index 29f320a537..7ae00e4c48 100644
        onecat::detail::set_last_error(
            "onecat_qsa_sparse_attention: unsupported kv_codec");
 diff --git a/csrc/sm70/kernels/gemm/dense_tiled_hmma.cuh b/csrc/sm70/kernels/gemm/dense_tiled_hmma.cuh
-index 4b6b6674a5..ca84b0295b 100644
+index 4b6b6674a5..338e2d400f 100644
 --- a/csrc/sm70/kernels/gemm/dense_tiled_hmma.cuh
 +++ b/csrc/sm70/kernels/gemm/dense_tiled_hmma.cuh
-@@ -831,17 +831,8 @@ struct TileBLoader<wload::Fp16Tag> : TileBRowMajor16Loader<false> {};
+@@ -831,16 +831,7 @@ struct TileBLoader<wload::Fp16Tag> : TileBRowMajor16Loader<false> {};
  template <>
  struct TileBLoader<wload::Bf16Tag> : TileBRowMajor16Loader<true> {};
  
@@ -12351,23 +13860,10 @@ index 4b6b6674a5..ca84b0295b 100644
 -//   - Tight QPN tags (NVFP4/FP8/INT8) fit in <=96 regs -> 2 CTAs/SM (20 warps/SM)
 -//   - Heavy W4A16/W8A16/RowMajor16 loaders use 104..116 regs -> min_blocks=1
 -//     (avoids any register spill while keeping 100% stack == 0B!).
--template <typename QuantTag>
-+#include "p12_hmma_loader.cuh"
 +
+ template <typename QuantTag>
  struct TiledBm80Support {
    static constexpr bool value = true;
- };
-@@ -853,6 +844,10 @@ template <>
- struct TiledBm80Support<W8a16QpnTag> {
-   static constexpr bool value = false;
- };
-+template <>
-+struct TiledBm80Support<P12Tag> {
-+  static constexpr bool value = false;
-+};
- 
- template <typename QuantTag>
- struct TiledBm80MinBlocks {
 diff --git a/csrc/sm70/kernels/norm_quant/hc_mix.cu b/csrc/sm70/kernels/norm_quant/hc_mix.cu
 index 42180070f3..5799d3d747 100644
 --- a/csrc/sm70/kernels/norm_quant/hc_mix.cu
